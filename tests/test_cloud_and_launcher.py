@@ -1,0 +1,122 @@
+"""Unit tests for custom style pre-fill, run.bat launcher, and cloud LLM/image backends."""
+from __future__ import annotations
+
+from io import BytesIO
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+import zipfile
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app.config_store import BUILTIN_STYLES, ConfigStore
+from app.image_backends import (
+    IMAGE_GENERATORS,
+    build_aihorde_image_payload,
+    build_novelai_image_payload,
+    build_openai_image_payload,
+    generate_novelai,
+)
+from app.llm_client import (
+    LLM_REFINE_HANDLERS,
+    build_aihorde_text_payload,
+    build_anthropic_payload,
+    build_gemini_payload,
+)
+
+
+class TestCloudBackendsAndPayloads(unittest.TestCase):
+    def test_cloud_providers_registered(self) -> None:
+        for key in ("openai", "koboldcpp", "openrouter", "deepseek", "novelai_text", "openai_cloud", "anthropic", "gemini", "aihorde_text"):
+            self.assertIn(key, LLM_REFINE_HANDLERS)
+        for key in ("comfyui", "a1111", "aihorde", "novelai", "openai_images", "gemini_imagen"):
+            self.assertIn(key, IMAGE_GENERATORS)
+
+    def test_cloud_llm_payloads_respect_default_sampling(self) -> None:
+        cfg_default = {"use_default_sampling": True, "temperature": 0.4, "top_p": 0.9, "max_tokens": 300, "cloud": {"model": "m1"}}
+        anth = build_anthropic_payload(cfg_default, "sys", "usr")
+        self.assertNotIn("temperature", anth)
+        self.assertNotIn("top_p", anth)
+        self.assertEqual(anth["model"], "m1")
+
+        gem = build_gemini_payload(cfg_default, "sys", "usr")
+        self.assertNotIn("temperature", gem["generationConfig"])
+        self.assertNotIn("topP", gem["generationConfig"])
+
+        horde = build_aihorde_text_payload(cfg_default, "sys", "usr")
+        self.assertNotIn("temperature", horde["params"])
+        self.assertNotIn("top_p", horde["params"])
+        self.assertEqual(horde["models"], ["m1"])
+
+        cfg_custom = dict(cfg_default, use_default_sampling=False)
+        self.assertEqual(build_anthropic_payload(cfg_custom, "s", "u")["temperature"], 0.4)
+        self.assertEqual(build_gemini_payload(cfg_custom, "s", "u")["generationConfig"]["topP"], 0.9)
+        self.assertEqual(build_aihorde_text_payload(cfg_custom, "s", "u")["params"]["temperature"], 0.4)
+
+    def test_cloud_image_payload_builders(self) -> None:
+        hp = build_aihorde_image_payload({"width": 512, "height": 768, "model": "SDXL", "nsfw": True}, "1girl", "lowres")
+        self.assertIn("### lowres", hp["prompt"])
+        self.assertEqual(hp["models"], ["SDXL"])
+        self.assertTrue(hp["nsfw"])
+
+        np = build_novelai_image_payload({"model": "nai-diffusion-4-5-curated", "steps": 20, "seed": 99}, "1girl", "bad")
+        self.assertEqual(np["parameters"]["uc"], "bad")
+        self.assertEqual(np["parameters"]["seed"], 99)
+
+        op = build_openai_image_payload({"model": "gpt-image-1", "size": "1024x1536"}, "portrait")
+        self.assertNotIn("response_format", op)
+        op_dalle = build_openai_image_payload({"model": "dall-e-3", "size": "1024x1024"}, "portrait")
+        self.assertEqual(op_dalle["response_format"], "b64_json")
+
+    @patch("app.image_backends.requests.post")
+    def test_novelai_extracts_zip_image_bytes(self, mock_post: MagicMock) -> None:
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("image_0.png", b"FAKE_PNG_BYTES")
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.headers = {"Content-Type": "application/x-zip-compressed"}
+        resp.content = buf.getvalue()
+        mock_post.return_value = resp
+
+        out = generate_novelai({"api_key": "tok", "base_url": "https://image.novelai.net"}, "1girl", "")
+        self.assertEqual(out, b"FAKE_PNG_BYTES")
+
+
+class TestCustomStylePrefillAndLauncher(unittest.TestCase):
+    def test_run_bat_exists_and_checks_requirements(self) -> None:
+        bat = ROOT / "run.bat"
+        self.assertTrue(bat.exists())
+        text = bat.read_text(encoding="utf-8")
+        self.assertIn("requirements.txt", text)
+        self.assertIn("main.py", text)
+
+    def test_add_custom_style_prefills_default_instruction_and_disclaimer(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from app.ui.settings_dialog import SettingsDialog
+
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(settings_path=Path(tmp) / "settings.json")
+            dlg = SettingsDialog(store)
+            dlg._add_custom_style()
+            expected = BUILTIN_STYLES[0]["llm_instruction"].strip()
+            self.assertEqual(dlg.style_instr_edit.toPlainText().strip(), expected)
+            self.assertIn("NSFW", dlg.cloud_nsfw_disclaimer.text())
+            self.assertIn("DISCLAIMER", dlg.cloud_nsfw_disclaimer.text())
+            # Ensure dialog stays resizable and compact enough for smaller displays.
+            self.assertTrue(dlg.isSizeGripEnabled())
+            dlg.resize(680, 480)
+            self.assertLessEqual(dlg.minimumSizeHint().height(), 600)
+            self.assertEqual(dlg.height(), 480)
+            dlg.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

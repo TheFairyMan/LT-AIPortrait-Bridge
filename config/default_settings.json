@@ -1,0 +1,114 @@
+{
+  "game_folder": "",
+  "save_folder": "",
+  "last_save_file": "",
+  "include_player": true,
+  "llm": {
+    "enabled": false,
+    "provider": "openai",
+    "openai_base_url": "http://127.0.0.1:1234/v1",
+    "openai_api_key": "",
+    "openai_model": "",
+    "kobold_base_url": "http://127.0.0.1:5001",
+    "cloud": {
+      "api_key": "",
+      "base_url": "",
+      "model": "",
+      "anthropic_version": "2023-06-01",
+      "horde_api_key": "0000000000",
+      "horde_base_url": "https://aihorde.net"
+    },
+    "use_default_sampling": false,
+    "temperature": 0.4,
+    "max_tokens": 350,
+    "top_p": 0.9,
+    "timeout_seconds": 60
+  },
+  "prompt": {
+    "base_prompt_key": "default_priority",
+    "base_prompt": "You are an expert image-prompt writer creating a single character portrait prompt for an anime/fantasy RPG character.\nConvert the provided structured character data into a vivid, faithful visual prompt.\nFollow this strict priority ordering from left to right:\n1. Core identity: subject tag (use 1boy and otoko no ko for feminine-male / trap characters, never 1girl), exact age / age impression (do NOT default everyone to mid-20s), species/subspecies, any provided Race Prompt snippet, and skin/slime/fur/scale material & colour. Do NOT output redundant gender-presentation labels like 'feminine female', 'masculine female', or 'feminine male' verbatim.\n2. Head & face: hair style, length, and colour; eyes (ALWAYS preserve exact eye colour, iris/pupil shape, and makeup); ears, horns, antennae, facial hair, lips, and expression cues.\n3. Body & build: use clear relative stature cues (e.g., very short, petite, average height, tall) and natural bust/chest wording (do NOT use vague words like sizeable). Any raw cm heights or bra cup sizes marked '(ref: ...)' in the character data are provided ONLY as reference to gauge exact size when multiple sizes share a word — do NOT output raw cm values or cup sizes in the final prompt. Include body frame, muscle tone, hips, and ass (use 'ass', not 'rear'), plus tail, wings, and distinct non-human anatomy.\n4. Clothing: describe ONLY the garments listed under their worn slots. Respect any explicitly empty/missing slots, displaced garment states (e.g., pulled down, shifted aside, unzipped), or state of undress (e.g., no shirt, no pants, barefoot, nude) and do NOT invent unmentioned clothes. Include weapons ONLY if listed under Equipped Weapons or explicitly requested in Extra Notes.\nRules:\n- Mention genitals ONLY if explicitly listed in the provided data as exposed/visible AND visible within the intended portrait framing; never invent or force genitals when covered by clothing/underwear.\n- Treat any raw cm lengths or cup sizes marked '(ref: ...)' strictly as reference only — do NOT output them.\n- Output ONLY the final character prompt text with no preamble, labels, explanations, or markdown.\n- Do NOT include quality tags (e.g., masterpiece, best quality, 8k) or art-style tags unless explicitly instructed below.",
+    "custom_base_prompts": [],
+    "style_key": "natural_english",
+    "custom_styles": [],
+    "quality_style": "masterpiece, best quality, detailed character portrait",
+    "quality_placement": "prefix",
+    "negative_prompt": "lowres, bad anatomy, bad hands, text, watermark, blurry, worst quality, low quality",
+    "clothing_mode": "equipped",
+    "custom_clothes": "",
+    "include_exposed_genitals": false,
+    "include_equipped_weapons": false,
+    "race_prompts_enabled": true,
+    "race_prompts": [],
+    "extra_notes": ""
+  },
+  "image_backend": {
+    "provider": "comfyui",
+    "comfyui": {
+      "base_url": "http://127.0.0.1:8188",
+      "workflow_path": "config/comfyui_workflow_example.json",
+      "positive_node_id": "",
+      "negative_node_id": "",
+      "sampler_node_id": "",
+      "width": 832,
+      "height": 1216,
+      "steps": 24,
+      "cfg": 6.5,
+      "seed": -1,
+      "poll_interval": 1.0,
+      "timeout_seconds": 180
+    },
+    "a1111": {
+      "base_url": "http://127.0.0.1:7860",
+      "checkpoint": "",
+      "sampler_name": "DPM++ 2M Karras",
+      "scheduler": "Automatic",
+      "width": 832,
+      "height": 1216,
+      "steps": 24,
+      "cfg_scale": 6.5,
+      "seed": -1,
+      "loras": [],
+      "timeout_seconds": 180
+    },
+    "aihorde": {
+      "base_url": "https://aihorde.net",
+      "api_key": "0000000000",
+      "model": "",
+      "sampler_name": "k_euler_a",
+      "width": 832,
+      "height": 1216,
+      "steps": 25,
+      "cfg_scale": 6.5,
+      "seed": "",
+      "nsfw": true,
+      "poll_interval": 2.0,
+      "timeout_seconds": 240
+    },
+    "novelai": {
+      "base_url": "https://image.novelai.net",
+      "api_key": "",
+      "model": "nai-diffusion-4-5-curated",
+      "sampler": "k_euler",
+      "width": 832,
+      "height": 1216,
+      "steps": 28,
+      "scale": 5.0,
+      "seed": -1,
+      "timeout_seconds": 120
+    },
+    "openai_images": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-image-1",
+      "size": "1024x1536",
+      "timeout_seconds": 120
+    },
+    "gemini_imagen": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "api_key": "",
+      "model": "imagen-3.0-generate-002",
+      "aspect_ratio": "3:4",
+      "timeout_seconds": 120
+    }
+  }
+}

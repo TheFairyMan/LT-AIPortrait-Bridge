@@ -1,0 +1,843 @@
+"""Main PySide6 desktop window for AIPortrait-Bridge."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
+from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QRadioButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.config_store import ConfigStore, DEFAULT_BASE_PROMPT
+from app.lt_enums import femininity_descriptor, format_gender_identity, format_subspecies
+from app.models import CharacterRecord, ParsedSave, SaveFileInfo
+from app.portrait_manager import (
+    delete_single_portrait,
+    list_character_portraits,
+    resolve_character_portrait_dir,
+)
+from app.prompt_builder import (
+    apply_quality_placement,
+    build_direct_prompt,
+    build_disambiguation_summary,
+    build_llm_messages,
+)
+from app.save_parser import infer_game_folder_from_save, scan_save_files
+from app.ui.prompt_review_dialog import PromptReviewDialog
+from app.ui.settings_dialog import SettingsDialog
+from app.ui.workers import ImageGenWorker, LlmRefineWorker, SaveParseWorker
+
+
+class MainWindow(QMainWindow):
+    """Primary desktop interface combining save browser, character disambiguation, prompt builder, and portrait gallery."""
+
+    def __init__(self, config: ConfigStore) -> None:
+        super().__init__()
+        self.config = config
+        self.setWindowTitle("AIPortrait-Bridge — Lilith's Throne Portrait Generator")
+        self.resize(1380, 860)
+
+        self._save_files: List[SaveFileInfo] = []
+        self._parsed_save: Optional[ParsedSave] = None
+        self._filtered_chars: List[CharacterRecord] = []
+        self._selected_char: Optional[CharacterRecord] = None
+        self._active_portrait_dir: Optional[Path] = None
+        self._gallery_files: List[Path] = []
+        self._parse_worker: Optional[SaveParseWorker] = None
+        self._llm_worker: Optional[LlmRefineWorker] = None
+        self._img_worker: Optional[ImageGenWorker] = None
+        self._last_prompt_source = "Direct"
+
+        self._build_ui()
+        self._load_controls_from_config()
+        self._initial_scan()
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 6)
+        root.setSpacing(8)
+
+        # --- Top Save Bar ---
+        save_bar = QGroupBox("Save File & Game Folder")
+        sb = QHBoxLayout(save_bar)
+
+        self.save_combo = QComboBox()
+        self.save_combo.setMinimumWidth(340)
+        self.save_combo.setToolTip("Automatically selects the most recently modified save when scanning.")
+        self.refresh_saves_btn = QPushButton("Refresh")
+        self.browse_folder_btn = QPushButton("Select Save / Game Folder")
+        self.browse_file_btn = QPushButton("Open Save XML...")
+        self.game_id_badge = QLabel("Game ID: —")
+        self.game_id_badge.setObjectName("badgeLabel")
+        self.settings_btn = QPushButton("Settings")
+
+        sb.addWidget(QLabel("Save:"))
+        sb.addWidget(self.save_combo, stretch=2)
+        sb.addWidget(self.refresh_saves_btn)
+        sb.addWidget(self.browse_folder_btn)
+        sb.addWidget(self.browse_file_btn)
+        sb.addWidget(self.game_id_badge)
+        sb.addWidget(self.settings_btn)
+        root.addWidget(save_bar)
+
+        # --- 3-Column Splitter ---
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(splitter, stretch=1)
+
+        # LEFT: Character search & list
+        left_panel = QWidget()
+        lv = QVBoxLayout(left_panel)
+        lv.setContentsMargins(0, 0, 4, 0)
+        char_group = QGroupBox("Characters")
+        cg = QVBoxLayout(char_group)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search by name, ID, race, trait, outfit...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.char_count_label = QLabel("No save loaded.")
+        self.char_count_label.setObjectName("mutedLabel")
+        self.char_list = QListWidget()
+        cg.addWidget(self.search_edit)
+        cg.addWidget(self.char_count_label)
+        cg.addWidget(self.char_list, stretch=1)
+        lv.addWidget(char_group)
+        splitter.addWidget(left_panel)
+
+        # CENTER: Disambiguation metadata + prompt controls
+        center_panel = QWidget()
+        cv = QVBoxLayout(center_panel)
+        cv.setContentsMargins(4, 0, 4, 0)
+
+        details_group = QGroupBox("Character Disambiguation Details")
+        dg = QVBoxLayout(details_group)
+        self.details_text = QPlainTextEdit()
+        self.details_text.setReadOnly(True)
+        self.details_text.setPlaceholderText("Select a character from the list to inspect ID, race, appearance, and equipped clothing.")
+        self.details_text.setMinimumHeight(210)
+        dg.addWidget(self.details_text)
+        cv.addWidget(details_group, stretch=2)
+
+        prompt_group = QGroupBox("Prompt Generation Controls")
+        pg = QVBoxLayout(prompt_group)
+
+        top_opts = QHBoxLayout()
+        self.llm_toggle = QCheckBox("Use Local LLM Prompt Refinement")
+        self.llm_toggle.setToolTip("When OFF, builds the prompt directly in code using the same priority order and style rules.")
+        top_opts.addWidget(self.llm_toggle)
+        top_opts.addStretch()
+        self.backend_badge = QLabel("Image Backend: ComfyUI")
+        self.backend_badge.setObjectName("badgeLabel")
+        top_opts.addWidget(self.backend_badge)
+        pg.addLayout(top_opts)
+
+        pf = QFormLayout()
+        self.style_combo = QComboBox()
+        pf.addRow("Prompt Style:", self.style_combo)
+
+        qa_row = QHBoxLayout()
+        self.qa_edit = QLineEdit()
+        self.qa_edit.setPlaceholderText("Blank = ask LLM to add quality/art-style tags (fallback instruction)")
+        self.qa_placement_combo = QComboBox()
+        self.qa_placement_combo.addItem("Prefix", "prefix")
+        self.qa_placement_combo.addItem("Postfix", "postfix")
+        self.qa_placement_combo.setMaximumWidth(100)
+        qa_row.addWidget(self.qa_edit, stretch=1)
+        qa_row.addWidget(self.qa_placement_combo)
+        pf.addRow("Quality & Art Style:", qa_row)
+
+        cloth_mode_row = QHBoxLayout()
+        self.cloth_equipped_rb = QRadioButton("Equipped Clothes")
+        self.cloth_custom_rb = QRadioButton("Custom Clothes (skip equipped)")
+        self.cloth_btn_group = QButtonGroup(self)
+        self.cloth_btn_group.addButton(self.cloth_equipped_rb)
+        self.cloth_btn_group.addButton(self.cloth_custom_rb)
+        self.cloth_equipped_rb.setChecked(True)
+        cloth_mode_row.addWidget(self.cloth_equipped_rb)
+        cloth_mode_row.addWidget(self.cloth_custom_rb)
+        cloth_mode_row.addStretch()
+        pf.addRow("Clothing Mode:", cloth_mode_row)
+
+        self.custom_clothes_edit = QLineEdit()
+        self.custom_clothes_edit.setPlaceholderText("e.g., tavern apron over a white linen blouse, leather boots")
+        self.custom_clothes_edit.setEnabled(False)
+        pf.addRow("Custom Outfit:", self.custom_clothes_edit)
+
+        toggles_row = QHBoxLayout()
+        self.include_genitals_chk = QCheckBox("Include Exposed Genitals in Prompts")
+        self.include_genitals_chk.setToolTip(
+            "When ON, includes penis/vagina anatomy ONLY if uncovered/exposed by equipped clothing "
+            "(or displaced garment states) and visible in the portrait."
+        )
+        self.include_weapons_chk = QCheckBox("Include Equipped Weapons")
+        self.include_weapons_chk.setToolTip(
+            "When ON, includes the character's equipped weapons alongside appearance and clothing."
+        )
+        toggles_row.addWidget(self.include_genitals_chk)
+        toggles_row.addSpacing(12)
+        toggles_row.addWidget(self.include_weapons_chk)
+        toggles_row.addStretch()
+        pf.addRow("", toggles_row)
+
+        self.extra_notes_edit = QLineEdit()
+        self.extra_notes_edit.setPlaceholderText("Optional pose, lighting, or expression notes...")
+        pf.addRow("Extra Notes:", self.extra_notes_edit)
+
+        self.neg_prompt_edit = QLineEdit()
+        pf.addRow("Negative Prompt:", self.neg_prompt_edit)
+        pg.addLayout(pf)
+
+        action_row = QHBoxLayout()
+        self.generate_btn = QPushButton("Build Prompt && Review / Generate Portrait")
+        self.generate_btn.setObjectName("primaryButton")
+        self.generate_btn.setEnabled(False)
+        self.edit_base_btn = QPushButton("Edit Base Prompt / Styles...")
+        action_row.addWidget(self.edit_base_btn)
+        action_row.addStretch()
+        action_row.addWidget(self.generate_btn)
+        pg.addLayout(action_row)
+
+        cv.addWidget(prompt_group, stretch=2)
+        splitter.addWidget(center_panel)
+
+        # RIGHT: Portrait Gallery
+        right_panel = QWidget()
+        rv = QVBoxLayout(right_panel)
+        rv.setContentsMargins(4, 0, 0, 0)
+        gal_group = QGroupBox("Character Portrait Gallery")
+        gg = QVBoxLayout(gal_group)
+
+        self.folder_label = QLabel("Folder: —")
+        self.folder_label.setObjectName("mutedLabel")
+        self.folder_label.setWordWrap(True)
+        gg.addWidget(self.folder_label)
+
+        self.preview_label = QLabel("No portrait selected")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setMinimumSize(280, 340)
+        self.preview_label.setStyleSheet(
+            "background-color: #14161b; border: 1px solid #2d323e; border-radius: 5px; color: #7c8599;"
+        )
+        gg.addWidget(self.preview_label, stretch=3)
+
+        self.gallery_list = QListWidget()
+        self.gallery_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.gallery_list.setIconSize(QSize(78, 108))
+        self.gallery_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.gallery_list.setMovement(QListWidget.Movement.Static)
+        self.gallery_list.setMinimumHeight(140)
+        self.gallery_list.setSpacing(6)
+        gg.addWidget(self.gallery_list, stretch=1)
+
+        g_btns = QHBoxLayout()
+        self.open_folder_btn = QPushButton("Open Folder")
+        self.refresh_gal_btn = QPushButton("Refresh")
+        self.delete_img_btn = QPushButton("Delete Image")
+        self.delete_img_btn.setObjectName("dangerButton")
+        self.delete_img_btn.setEnabled(False)
+        self.open_folder_btn.setEnabled(False)
+        g_btns.addWidget(self.open_folder_btn)
+        g_btns.addWidget(self.refresh_gal_btn)
+        g_btns.addStretch()
+        g_btns.addWidget(self.delete_img_btn)
+        gg.addLayout(g_btns)
+
+        rv.addWidget(gal_group)
+        splitter.addWidget(right_panel)
+
+        splitter.setSizes([310, 620, 410])
+
+        # --- Signal wiring ---
+        self.refresh_saves_btn.clicked.connect(self._scan_configured_folder)
+        self.browse_folder_btn.clicked.connect(self._choose_save_or_game_folder)
+        self.browse_file_btn.clicked.connect(self._open_single_save_file)
+        self.save_combo.currentIndexChanged.connect(self._on_save_combo_changed)
+        self.settings_btn.clicked.connect(self._open_settings)
+        self.edit_base_btn.clicked.connect(self._open_settings)
+
+        self.search_edit.textChanged.connect(self._apply_character_filter)
+        self.char_list.currentRowChanged.connect(self._on_character_selected)
+
+        self.cloth_custom_rb.toggled.connect(self._on_clothing_mode_toggled)
+        self.include_genitals_chk.toggled.connect(self._persist_quick_controls)
+        self.include_weapons_chk.toggled.connect(self._on_weapons_toggle_changed)
+        self.llm_toggle.toggled.connect(self._persist_quick_controls)
+        self.style_combo.currentIndexChanged.connect(self._persist_quick_controls)
+        self.qa_placement_combo.currentIndexChanged.connect(self._persist_quick_controls)
+        self.qa_edit.editingFinished.connect(self._persist_quick_controls)
+        self.neg_prompt_edit.editingFinished.connect(self._persist_quick_controls)
+        self.custom_clothes_edit.editingFinished.connect(self._persist_quick_controls)
+        self.extra_notes_edit.editingFinished.connect(self._persist_quick_controls)
+
+        self.generate_btn.clicked.connect(self._start_prompt_workflow)
+        self.gallery_list.currentRowChanged.connect(self._on_gallery_item_selected)
+        self.open_folder_btn.clicked.connect(self._open_portrait_folder)
+        self.refresh_gal_btn.clicked.connect(self._refresh_gallery)
+        self.delete_img_btn.clicked.connect(self._delete_selected_image)
+
+        self.statusBar().showMessage("Ready. Select a Lilith's Throne game/save folder or open a save XML file.")
+
+    # ------------------------------------------------------------------
+    # Config sync
+    # ------------------------------------------------------------------
+    def _load_controls_from_config(self) -> None:
+        prompt_cfg = self.config.data.get("prompt", {})
+        llm_cfg = self.config.data.get("llm", {})
+        img_cfg = self.config.data.get("image_backend", {})
+
+        self.llm_toggle.blockSignals(True)
+        self.llm_toggle.setChecked(bool(llm_cfg.get("enabled", False)))
+        self.llm_toggle.blockSignals(False)
+
+        self._reload_style_combo(str(prompt_cfg.get("style_key", "natural_english")))
+
+        self.qa_edit.setText(str(prompt_cfg.get("quality_style", "")))
+        p_idx = self.qa_placement_combo.findData(str(prompt_cfg.get("quality_placement", "prefix")))
+        self.qa_placement_combo.setCurrentIndex(max(0, p_idx))
+
+        mode = str(prompt_cfg.get("clothing_mode", "equipped")).lower()
+        self.cloth_custom_rb.setChecked(mode == "custom")
+        self.cloth_equipped_rb.setChecked(mode != "custom")
+        self.custom_clothes_edit.setEnabled(mode == "custom")
+        self.custom_clothes_edit.setText(str(prompt_cfg.get("custom_clothes", "")))
+        self.include_genitals_chk.blockSignals(True)
+        self.include_genitals_chk.setChecked(bool(prompt_cfg.get("include_exposed_genitals", False)))
+        self.include_genitals_chk.blockSignals(False)
+        self.include_weapons_chk.blockSignals(True)
+        self.include_weapons_chk.setChecked(bool(prompt_cfg.get("include_equipped_weapons", False)))
+        self.include_weapons_chk.blockSignals(False)
+        self.extra_notes_edit.setText(str(prompt_cfg.get("extra_notes", "")))
+        self.neg_prompt_edit.setText(str(prompt_cfg.get("negative_prompt", "")))
+
+        provider = str(img_cfg.get("provider", "comfyui")).lower()
+        provider_labels = {
+            "comfyui": "ComfyUI",
+            "a1111": "A1111 / Forge-neo",
+            "aihorde": "AI Horde (Cloud)",
+            "novelai": "NovelAI (Cloud)",
+            "openai_images": "OpenAI Images (Cloud)",
+            "gemini_imagen": "Google Imagen (Cloud)",
+        }
+        self.backend_badge.setText(f"Image Backend: {provider_labels.get(provider, provider)}")
+
+    def _reload_style_combo(self, selected_key: str) -> None:
+        self.style_combo.blockSignals(True)
+        self.style_combo.clear()
+        for preset in self.config.get_all_styles():
+            label = preset.name if preset.built_in else f"{preset.name} (Custom)"
+            self.style_combo.addItem(label, preset.key)
+            idx = self.style_combo.count() - 1
+            self.style_combo.setItemData(idx, preset.description, Qt.ItemDataRole.ToolTipRole)
+        found = self.style_combo.findData(selected_key)
+        self.style_combo.setCurrentIndex(max(0, found))
+        self.style_combo.blockSignals(False)
+
+    def _persist_quick_controls(self) -> None:
+        self.config.data.setdefault("llm", {})["enabled"] = bool(self.llm_toggle.isChecked())
+        p = self.config.data.setdefault("prompt", {})
+        if self.style_combo.currentData():
+            p["style_key"] = str(self.style_combo.currentData())
+        p["quality_style"] = self.qa_edit.text().strip()
+        p["quality_placement"] = str(self.qa_placement_combo.currentData())
+        p["clothing_mode"] = "custom" if self.cloth_custom_rb.isChecked() else "equipped"
+        p["custom_clothes"] = self.custom_clothes_edit.text().strip()
+        p["include_exposed_genitals"] = bool(self.include_genitals_chk.isChecked())
+        p["include_equipped_weapons"] = bool(self.include_weapons_chk.isChecked())
+        p["extra_notes"] = self.extra_notes_edit.text().strip()
+        p["negative_prompt"] = self.neg_prompt_edit.text().strip()
+        self.config.save()
+
+    def _on_clothing_mode_toggled(self, is_custom: bool) -> None:
+        self.custom_clothes_edit.setEnabled(is_custom)
+        self._persist_quick_controls()
+
+    def _on_weapons_toggle_changed(self, _checked: bool) -> None:
+        self._persist_quick_controls()
+        if self._selected_char is not None:
+            self.details_text.setPlainText(
+                build_disambiguation_summary(
+                    self._selected_char,
+                    include_equipped_weapons=bool(self.include_weapons_chk.isChecked()),
+                )
+            )
+
+    def _open_settings(self) -> None:
+        self._persist_quick_controls()
+        dlg = SettingsDialog(self.config, self)
+        if dlg.exec() == SettingsDialog.DialogCode.Accepted:
+            self._load_controls_from_config()
+            if self._parsed_save:
+                self._refresh_gallery()
+            self.statusBar().showMessage("Settings saved.")
+
+    # ------------------------------------------------------------------
+    # Save scanning & loading
+    # ------------------------------------------------------------------
+    def _initial_scan(self) -> None:
+        save_folder = self.config.data.get("save_folder", "").strip()
+        game_folder = self.config.data.get("game_folder", "").strip()
+        last_save = self.config.data.get("last_save_file", "").strip()
+        if save_folder or game_folder:
+            self._scan_configured_folder()
+        elif last_save and Path(last_save).exists():
+            self._load_save_file(Path(last_save))
+
+    def _choose_save_or_game_folder(self) -> None:
+        start = self.config.data.get("save_folder") or self.config.data.get("game_folder") or ""
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Select Lilith's Throne Game Folder or data/saves Folder", start
+        )
+        if not chosen:
+            return
+        folder = Path(chosen)
+        if (folder / "data" / "saves").is_dir():
+            self.config.data["game_folder"] = str(folder)
+            self.config.data["save_folder"] = str(folder / "data" / "saves")
+        else:
+            self.config.data["save_folder"] = str(folder)
+            inferred = infer_game_folder_from_save(folder / "dummy.xml")
+            if inferred:
+                self.config.data["game_folder"] = str(inferred)
+        self.config.save()
+        self._scan_configured_folder()
+
+    def _scan_configured_folder(self) -> None:
+        folder_str = self.config.data.get("save_folder") or self.config.data.get("game_folder") or ""
+        if not folder_str:
+            self.statusBar().showMessage("No save/game folder selected yet. Click 'Select Save / Game Folder'.")
+            return
+        folder = Path(folder_str)
+        saves = scan_save_files(folder)
+        self._save_files = saves
+
+        self.save_combo.blockSignals(True)
+        self.save_combo.clear()
+        for info in saves:
+            self.save_combo.addItem(info.label, str(info.path))
+        self.save_combo.blockSignals(False)
+
+        if not saves:
+            self.statusBar().showMessage(f"No .xml save files found in {folder}.")
+            return
+
+        # Always auto-select the newest modified save on scan/refresh (index 0).
+        self.save_combo.setCurrentIndex(0)
+        self._load_save_file(saves[0].path)
+
+    def _open_single_save_file(self) -> None:
+        start = self.config.data.get("save_folder") or self.config.data.get("game_folder") or ""
+        path_str, _ = QFileDialog.getOpenFileName(
+            self, "Open Lilith's Throne Save XML", start, "XML Files (*.xml)"
+        )
+        if not path_str:
+            return
+        path = Path(path_str)
+        inferred = infer_game_folder_from_save(path)
+        if inferred and not self.config.data.get("game_folder"):
+            self.config.data["game_folder"] = str(inferred)
+        self.config.data["last_save_file"] = str(path)
+        self.config.save()
+
+        self.save_combo.blockSignals(True)
+        existing = self.save_combo.findData(str(path))
+        if existing < 0:
+            self.save_combo.insertItem(0, f"[Manual] {path.name}", str(path))
+            existing = 0
+        self.save_combo.setCurrentIndex(existing)
+        self.save_combo.blockSignals(False)
+        self._load_save_file(path)
+
+    def _on_save_combo_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        data = self.save_combo.itemData(idx)
+        if data:
+            self._load_save_file(Path(str(data)))
+
+    def _load_save_file(self, save_path: Path) -> None:
+        if not save_path.exists():
+            self.statusBar().showMessage(f"Save file not found: {save_path}")
+            return
+        self.config.data["last_save_file"] = str(save_path)
+        self.config.save()
+
+        self.statusBar().showMessage(f"Parsing save file: {save_path.name} ...")
+        self.char_count_label.setText("Loading characters...")
+        self.generate_btn.setEnabled(False)
+
+        include_player = bool(self.config.data.get("include_player", True))
+        self._parse_worker = SaveParseWorker(save_path, include_player=include_player, parent=self)
+        self._parse_worker.finished_save.connect(self._on_save_parsed)
+        self._parse_worker.failed.connect(self._on_save_parse_failed)
+        self._parse_worker.start()
+
+    def _on_save_parsed(self, parsed: ParsedSave) -> None:
+        self._parsed_save = parsed
+        inferred = infer_game_folder_from_save(parsed.save_path)
+        if inferred:
+            self.config.data["game_folder"] = str(inferred)
+            self.config.save()
+
+        gid_display = parsed.game_id or "default"
+        ver_display = f" (v{parsed.game_version})" if parsed.game_version else ""
+        date_display = f" | Date: {parsed.game_date}" if parsed.game_date else ""
+        self.game_id_badge.setText(f"Game ID: {gid_display}{ver_display}{date_display}")
+        self._apply_character_filter()
+        self.statusBar().showMessage(
+            f"Loaded {len(parsed.characters)} character(s) from {parsed.save_path.name}."
+        )
+
+    def _on_save_parse_failed(self, err: str) -> None:
+        self.char_count_label.setText("Failed to parse save.")
+        self.statusBar().showMessage(f"Save parse error: {err}")
+        QMessageBox.critical(self, "Save Parse Error", err)
+
+    # ------------------------------------------------------------------
+    # Character search & selection
+    # ------------------------------------------------------------------
+    def _apply_character_filter(self) -> None:
+        if not self._parsed_save:
+            self.char_list.clear()
+            self._filtered_chars = []
+            return
+        query = self.search_edit.text().strip().lower()
+        chars = self._parsed_save.characters
+        if query:
+            terms = query.split()
+            filtered = [c for c in chars if all(t in c.search_blob() for t in terms)]
+        else:
+            filtered = list(chars)
+
+        self._filtered_chars = filtered
+        self.char_list.blockSignals(True)
+        self.char_list.clear()
+        for c in filtered:
+            species = format_subspecies(c.subspecies)
+            gender = format_gender_identity(c.gender_identity, c.femininity)
+            fem = femininity_descriptor(c.femininity)
+            line1 = f"{c.display_name}  —  {c.char_id}"
+            line2 = f"{species} | {gender} ({fem}) | {len(c.equipped_clothing)} item(s)"
+            item = QListWidgetItem(f"{line1}\n{line2}")
+            self.char_list.addItem(item)
+        self.char_list.blockSignals(False)
+
+        self.char_count_label.setText(f"Showing {len(filtered)} of {len(chars)} character(s)")
+        if filtered:
+            self.char_list.setCurrentRow(0)
+            self._on_character_selected(0)
+        else:
+            self._selected_char = None
+            self.details_text.clear()
+            self.generate_btn.setEnabled(False)
+            self._refresh_gallery()
+
+    def _on_character_selected(self, row: int) -> None:
+        if not (0 <= row < len(self._filtered_chars)):
+            self._selected_char = None
+            self.details_text.clear()
+            self.generate_btn.setEnabled(False)
+            self._refresh_gallery()
+            return
+        char = self._filtered_chars[row]
+        self._selected_char = char
+        self.details_text.setPlainText(
+            build_disambiguation_summary(
+                char,
+                include_equipped_weapons=bool(self.include_weapons_chk.isChecked()),
+            )
+        )
+        self.generate_btn.setEnabled(True)
+        self._refresh_gallery()
+
+    # ------------------------------------------------------------------
+    # Portrait path & gallery management
+    # ------------------------------------------------------------------
+    def _current_game_root(self) -> Optional[Path]:
+        configured = str(self.config.data.get("game_folder", "")).strip()
+        if configured:
+            return Path(configured)
+        if self._parsed_save:
+            inferred = infer_game_folder_from_save(self._parsed_save.save_path)
+            if inferred:
+                return inferred
+            return self._parsed_save.save_path.parent
+        return None
+
+    def _refresh_gallery(self) -> None:
+        self.gallery_list.blockSignals(True)
+        self.gallery_list.clear()
+        self._gallery_files = []
+        self.preview_label.setPixmap(QPixmap())
+        self.preview_label.setText("No portrait selected")
+        self.delete_img_btn.setEnabled(False)
+        self.open_folder_btn.setEnabled(False)
+
+        if not self._selected_char or not self._parsed_save:
+            self.folder_label.setText("Folder: —")
+            self._active_portrait_dir = None
+            self.gallery_list.blockSignals(False)
+            return
+
+        game_root = self._current_game_root()
+        if not game_root:
+            self.folder_label.setText("Folder: (Set Game Root Folder in Settings)")
+            self._active_portrait_dir = None
+            self.gallery_list.blockSignals(False)
+            return
+
+        game_id = self._parsed_save.game_id or "default"
+        portrait_dir = resolve_character_portrait_dir(game_root, game_id, self._selected_char.char_id)
+        self._active_portrait_dir = portrait_dir
+        self.folder_label.setText(f"Folder: {portrait_dir}")
+        self.open_folder_btn.setEnabled(portrait_dir.exists())
+
+        files = list_character_portraits(portrait_dir)
+        self._gallery_files = files
+        for img_path in files:
+            pix = QPixmap(str(img_path))
+            icon = QIcon(pix.scaled(78, 108, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            item = QListWidgetItem(icon, img_path.name)
+            item.setToolTip(str(img_path))
+            self.gallery_list.addItem(item)
+
+        self.gallery_list.blockSignals(False)
+        if files:
+            self.gallery_list.setCurrentRow(0)
+            self._on_gallery_item_selected(0)
+        else:
+            self.preview_label.setText("No existing portraits yet.\nGenerate one to create this folder automatically.")
+
+    def _on_gallery_item_selected(self, row: int) -> None:
+        if not (0 <= row < len(self._gallery_files)):
+            self.preview_label.setPixmap(QPixmap())
+            self.preview_label.setText("No portrait selected")
+            self.delete_img_btn.setEnabled(False)
+            return
+        img_path = self._gallery_files[row]
+        pix = QPixmap(str(img_path))
+        if pix.isNull():
+            self.preview_label.setText(f"Unable to preview:\n{img_path.name}")
+        else:
+            scaled = pix.scaled(
+                max(260, self.preview_label.width() - 12),
+                max(300, self.preview_label.height() - 12),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.preview_label.setPixmap(scaled)
+        self.delete_img_btn.setEnabled(True)
+
+    def _open_portrait_folder(self) -> None:
+        if self._active_portrait_dir and self._active_portrait_dir.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._active_portrait_dir)))
+
+    def _delete_selected_image(self) -> None:
+        row = self.gallery_list.currentRow()
+        if not (0 <= row < len(self._gallery_files)) or not self._active_portrait_dir:
+            return
+        target = self._gallery_files[row]
+        reply = QMessageBox.question(
+            self,
+            "Delete Single Portrait Image",
+            f"Delete ONLY this image file?\n\n{target.name}\n\n"
+            "The character folder and all other portraits will NOT be touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            delete_single_portrait(target, expected_dir=self._active_portrait_dir)
+            self.statusBar().showMessage(f"Deleted image: {target.name}")
+            self._refresh_gallery()
+        except Exception as exc:
+            QMessageBox.critical(self, "Delete Failed", str(exc))
+
+    # ------------------------------------------------------------------
+    # Prompt building -> Mandatory Review -> Image Generation
+    # ------------------------------------------------------------------
+    def _start_prompt_workflow(self) -> None:
+        if not self._selected_char:
+            return
+        self._persist_quick_controls()
+        char = self._selected_char
+        prompt_cfg = self.config.data.get("prompt", {})
+        style = self.config.get_style_by_key(str(prompt_cfg.get("style_key", "natural_english")))
+        clothing_mode = str(prompt_cfg.get("clothing_mode", "equipped"))
+        custom_clothes = str(prompt_cfg.get("custom_clothes", ""))
+        quality_style = str(prompt_cfg.get("quality_style", ""))
+        quality_placement = str(prompt_cfg.get("quality_placement", "prefix"))
+        include_exposed_genitals = bool(prompt_cfg.get("include_exposed_genitals", False))
+        include_equipped_weapons = bool(prompt_cfg.get("include_equipped_weapons", False))
+        race_prompts_enabled = bool(prompt_cfg.get("race_prompts_enabled", True))
+        race_prompts = self.config.get_race_prompts()
+        extra_notes = str(prompt_cfg.get("extra_notes", ""))
+
+        if self.llm_toggle.isChecked():
+            base_prompt = str(prompt_cfg.get("base_prompt", DEFAULT_BASE_PROMPT))
+            sys_prompt, usr_prompt = build_llm_messages(
+                char=char,
+                base_prompt=base_prompt,
+                style=style,
+                clothing_mode=clothing_mode,
+                custom_clothes=custom_clothes,
+                quality_style=quality_style,
+                extra_notes=extra_notes,
+                include_exposed_genitals=include_exposed_genitals,
+                include_equipped_weapons=include_equipped_weapons,
+                race_prompts=race_prompts,
+                race_prompts_enabled=race_prompts_enabled,
+            )
+            self.generate_btn.setEnabled(False)
+            self.statusBar().showMessage("Requesting prompt refinement from local LLM...")
+            self._llm_worker = LlmRefineWorker(
+                llm_cfg=dict(self.config.data.get("llm", {})),
+                system_prompt=sys_prompt,
+                user_prompt=usr_prompt,
+                parent=self,
+            )
+            self._llm_worker.finished_prompt.connect(self._on_llm_prompt_ready)
+            self._llm_worker.failed.connect(self._on_llm_failed)
+            self._llm_worker.start()
+        else:
+            direct = build_direct_prompt(
+                char=char,
+                style=style,
+                clothing_mode=clothing_mode,
+                custom_clothes=custom_clothes,
+                quality_style=quality_style,
+                quality_placement=quality_placement,
+                extra_notes=extra_notes,
+                include_exposed_genitals=include_exposed_genitals,
+                include_equipped_weapons=include_equipped_weapons,
+                race_prompts=race_prompts,
+                race_prompts_enabled=race_prompts_enabled,
+            )
+            self._last_prompt_source = "Direct (No LLM)"
+            self._show_prompt_review(direct)
+
+    def _on_llm_prompt_ready(self, llm_text: str) -> None:
+        self.generate_btn.setEnabled(self._selected_char is not None)
+        prompt_cfg = self.config.data.get("prompt", {})
+        quality_style = str(prompt_cfg.get("quality_style", ""))
+        quality_placement = str(prompt_cfg.get("quality_placement", "prefix"))
+        # Only wrap Q&A if the user provided one (otherwise fallback instruction let LLM include them).
+        final_prompt = apply_quality_placement(llm_text, quality_style, quality_placement)
+        provider = self.config.data.get("llm", {}).get("provider", "openai")
+        self._last_prompt_source = f"LLM ({provider})"
+        self.statusBar().showMessage(f"Prompt received from LLM ({provider}) — awaiting user review.")
+        self._show_prompt_review(final_prompt)
+
+    def _on_llm_failed(self, err: str) -> None:
+        self.generate_btn.setEnabled(self._selected_char is not None)
+        self.statusBar().showMessage(f"LLM failed: {err}")
+        QMessageBox.warning(
+            self,
+            "Local LLM Error",
+            f"Could not generate prompt via local LLM:\n\n{err}\n\n"
+            "You can turn off 'Use Local LLM' to use the direct code prompt builder instead.",
+        )
+
+    def _show_prompt_review(self, positive_prompt: str) -> None:
+        if not self._selected_char:
+            return
+        prompt_cfg = self.config.data.get("prompt", {})
+        style = self.config.get_style_by_key(str(prompt_cfg.get("style_key", "natural_english")))
+        clothing_label = "Custom Clothes" if prompt_cfg.get("clothing_mode") == "custom" else "Equipped Clothes"
+        qa = str(prompt_cfg.get("quality_style", "")).strip()
+        placement = str(prompt_cfg.get("quality_placement", "prefix")).capitalize()
+        quality_note = (
+            f"Quality & Art Style ({placement}): {qa}"
+            if qa
+            else "Quality & Art Style is blank — fallback instruction asked the LLM to include quality/style tags."
+        )
+
+        dlg = PromptReviewDialog(
+            character_label=f"{self._selected_char.display_name} ({self._selected_char.char_id})",
+            positive_prompt=positive_prompt,
+            negative_prompt=str(prompt_cfg.get("negative_prompt", "")),
+            source_label=self._last_prompt_source,
+            style_label=style.name,
+            clothing_label=clothing_label,
+            quality_note=quality_note,
+            parent=self,
+        )
+        dlg.exec()
+
+        if dlg.result_action == PromptReviewDialog.ACTION_RETRY:
+            self._start_prompt_workflow()
+            return
+        if dlg.result_action == PromptReviewDialog.ACTION_ACCEPT:
+            self._start_image_generation(dlg.positive_prompt, dlg.negative_prompt)
+            return
+        self.statusBar().showMessage("Prompt review cancelled — no image generated.")
+
+    def _start_image_generation(self, positive_prompt: str, negative_prompt: str) -> None:
+        if not self._selected_char or not self._parsed_save:
+            return
+        game_root = self._current_game_root()
+        if not game_root:
+            QMessageBox.warning(
+                self,
+                "Missing Game Folder",
+                "Please set the Lilith's Throne Game Root Folder in Settings so portraits can be saved to "
+                "data/images/<game_id>/characters/<character_id>/.",
+            )
+            return
+
+        img_cfg = self.config.data.get("image_backend", {})
+        provider = str(img_cfg.get("provider", "comfyui")).lower()
+        backend_cfg = dict(img_cfg.get(provider, img_cfg.get("comfyui", {})))
+        loras = self.config.get_loras() if provider == "a1111" else []
+
+        self.generate_btn.setEnabled(False)
+        self.statusBar().showMessage(
+            f"Generating portrait for {self._selected_char.display_name} via {provider}..."
+        )
+        self._img_worker = ImageGenWorker(
+            provider=provider,
+            backend_cfg=backend_cfg,
+            positive_prompt=positive_prompt,
+            negative_prompt=negative_prompt,
+            game_root=game_root,
+            game_id=self._parsed_save.game_id or "default",
+            character_id=self._selected_char.char_id,
+            loras=loras,
+            parent=self,
+        )
+        self._img_worker.finished_image.connect(self._on_image_saved)
+        self._img_worker.failed.connect(self._on_image_failed)
+        self._img_worker.start()
+
+    def _on_image_saved(self, saved_path: str) -> None:
+        self.generate_btn.setEnabled(self._selected_char is not None)
+        self.statusBar().showMessage(f"Portrait saved: {saved_path}")
+        self._refresh_gallery()
+
+    def _on_image_failed(self, err: str) -> None:
+        self.generate_btn.setEnabled(self._selected_char is not None)
+        self.statusBar().showMessage(f"Image generation failed: {err}")
+        QMessageBox.critical(self, "Image Generation Error", err)
