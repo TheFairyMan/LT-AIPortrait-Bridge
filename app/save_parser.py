@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 import xml.etree.ElementTree as ET
 
-from app.lt_enums import CLOTHING_SLOT_ORDER, parse_month_number
+from app.lt_enums import CLOTHING_SLOT_ORDER, PRESET_CONCEALMENT_LISTS, parse_month_number
 from app.models import BodyCovering, CharacterRecord, ClothingItem, ParsedSave, SaveFileInfo
 
 
@@ -421,6 +421,22 @@ def _parse_inventory(inv: ET.Element, record: CharacterRecord) -> None:
 
     clothing_items.sort(key=lambda item: CLOTHING_SLOT_ORDER.get(item.slot.upper(), 99))
     record.equipped_clothing = clothing_items
+
+    # Parse optional <extraBlockedParts> slot concealments (CharacterInventory.saveAsXML)
+    extra_concealed: List[str] = []
+    extra_bp_el = inv.find("extraBlockedParts")
+    if extra_bp_el is not None:
+        for cs_el in extra_bp_el.findall(".//concealedSlots"):
+            preset_name = _attr_str(cs_el, "values", "").upper()
+            if preset_name and preset_name in PRESET_CONCEALMENT_LISTS:
+                for slot_name in PRESET_CONCEALMENT_LISTS[preset_name]:
+                    if slot_name not in extra_concealed:
+                        extra_concealed.append(slot_name)
+            for slot_node in cs_el.findall("slot"):
+                slot_val = (slot_node.text or "").strip().upper()
+                if slot_val and slot_val not in extra_concealed:
+                    extra_concealed.append(slot_val)
+    record.extra_concealed_slots = extra_concealed
 
     weapons: List[str] = []
     for tag in ("mainWeapon0", "offhandWeapon0"):

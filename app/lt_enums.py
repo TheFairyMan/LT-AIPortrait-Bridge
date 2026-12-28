@@ -478,6 +478,45 @@ def hip_size_descriptor(value: int) -> str:
     return labels.get(max(0, min(7, value)), "average")
 
 
+# Gendered hip descriptors that must NOT be echoed verbatim into final prompts.
+# Width descriptors containing 'wide' or 'narrow' (e.g. 'very narrow hips', 'wide hips')
+# are explicitly excluded and passed through as-is.
+GENDERED_HIP_DESCRIPTORS = {"girly", "womanly", "manly"}
+
+_GENDERED_HIP_NEUTRAL_FALLBACK: Dict[str, str] = {
+    "girly": "average",
+    "womanly": "wide",
+    "manly": "straight",
+}
+
+
+def format_hip_description(value: int | str, include_ref: bool = False) -> str:
+    """Format hip proportions safely for direct prompts vs. LLM/UI reference context.
+
+    - ``girly hips``, ``womanly hips``, and ``manly hips`` are never emitted verbatim
+      in direct mode (replaced with neutral proportion wording) and are wrapped as
+      ``(ref: ... hips)`` when ``include_ref=True`` for LLM / Appearance Summary context.
+    - Descriptors with ``wide`` or ``narrow`` (and ``straight``) are kept verbatim.
+    """
+    if isinstance(value, str):
+        raw_desc = value.strip().lower()
+        if raw_desc.endswith(" hips"):
+            raw_desc = raw_desc[:-5].strip()
+    else:
+        raw_desc = hip_size_descriptor(value).strip().lower()
+
+    if not raw_desc:
+        raw_desc = "average"
+
+    if raw_desc in GENDERED_HIP_DESCRIPTORS:
+        neutral = _GENDERED_HIP_NEUTRAL_FALLBACK[raw_desc]
+        if include_ref:
+            return f"{neutral} hips (ref: {raw_desc} hips)"
+        return f"{neutral} hips"
+
+    return f"{raw_desc} hips"
+
+
 def hair_length_descriptor(cm: int) -> str:
     """Map LT hair length in cm to HairLength enum wording."""
     if cm < 1:
@@ -582,6 +621,43 @@ DISPLACEMENT_PAST_LABELS: Dict[str, str] = {
 }
 
 EXPOSING_DISPLACEMENT_TYPES = set(DISPLACEMENT_PAST_LABELS.keys())
+
+# Aligned with liliths-throne-public PresetConcealmentLists.java
+PRESET_CONCEALMENT_LISTS: Dict[str, List[str]] = {
+    "NONE": [],
+    "CONCEALED_PARTIAL_TORSO": [
+        "STOMACH", "CHEST", "NIPPLE", "PIERCING_NIPPLE", "PIERCING_STOMACH",
+    ],
+    "CONCEALED_PARTIAL_TORSO_STOMACH_VISIBLE": [
+        "CHEST", "NIPPLE", "PIERCING_NIPPLE",
+    ],
+    "CONCEALED_STOMACH": ["PIERCING_STOMACH"],
+    "CONCEALED_BREASTS": ["NIPPLE", "PIERCING_NIPPLE"],
+    "CONCEALED_FULL_TORSO": [
+        "TORSO_UNDER", "STOMACH", "CHEST", "NIPPLE", "PIERCING_NIPPLE", "PIERCING_STOMACH",
+    ],
+    "CONCEALED_GENITALS": [
+        "VAGINA", "ANUS", "PENIS", "PIERCING_PENIS", "PIERCING_VAGINA",
+    ],
+    "CONCEALED_GENITALS_NO_PENIS": [
+        "VAGINA", "ANUS", "PIERCING_VAGINA",
+    ],
+    "CONCEALED_GENITALS_NO_ANUS": [
+        "VAGINA", "PENIS", "PIERCING_PENIS", "PIERCING_VAGINA",
+    ],
+    "CONCEALED_GROIN": [
+        "GROIN", "VAGINA", "ANUS", "PENIS", "PIERCING_PENIS", "PIERCING_VAGINA",
+    ],
+    "CONCEALED_TAUR": [
+        "STOMACH", "PIERCING_STOMACH", "GROIN", "VAGINA", "ANUS", "PENIS", "PIERCING_PENIS", "PIERCING_VAGINA",
+    ],
+    "CONCEALED_DRESS_FRONT_FULL": [
+        "STOMACH", "CHEST", "NIPPLE", "PIERCING_NIPPLE", "PIERCING_STOMACH",
+        "GROIN", "VAGINA", "PENIS", "PIERCING_PENIS", "PIERCING_VAGINA",
+    ],
+    "CONCEALED_UNZIPS_GROIN": ["GROIN", "PENIS", "PIERCING_PENIS"],
+    "CONCEALED_ANKLES_FROM_TROUSERS": ["ANKLE", "SOCK"],
+}
 
 
 def format_displacement_list(displaced_types: List[str]) -> str:

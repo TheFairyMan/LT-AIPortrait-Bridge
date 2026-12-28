@@ -5,7 +5,26 @@ All notable codebase updates to **LT-AIPortrait-Bridge** are documented here.
 
 ---
 
-## [v1.02] — 2026-12-28 (uncommitted)
+## [v1.03] — 2026-12-28
+
+### Added
+- **Concealed / covered clothing visibility tracking** (`app/prompt_builder.py`, `app/lt_enums.py`, `app/save_parser.py`, `app/models.py`):
+  - Modeled outer-layer concealment and displacement/opening rules on Lilith's Throne's `PresetConcealmentLists.java`, `BlockedParts.java`, `DisplacementType.java`, and `CharacterInventory.getInventorySlotsConcealed()` (including parsing optional `<extraBlockedParts>` slot concealments from save XMLs).
+  - Direct (no-LLM) prompts now omit covered/concealed underlayers (such as bras, panties/briefs, and trouser-covered socks) unless exposed via displacement/opening (e.g., unbuttoned, unzipped, pulled down/up, shifted aside) or sheer/transparent outer garments.
+  - LLM user messages keep covered garments in a dedicated `Covered / Concealed Underlayers (reference only ...)` line so reference context is preserved while instructing the LLM not to include them unless displaced/open/visible; exposed underlayers are annotated with `visible under <displaced garment>`.
+  - Appearance / Disambiguation Summary continues showing all equipped items, tagged with `[covered by ...]` or `[visible under ...]`.
+- **Reference-only handling for gendered hip descriptors** (`app/lt_enums.py`, `app/prompt_builder.py`):
+  - Added `format_hip_description()` so `girly hips`, `womanly hips`, and `manly hips` are never echoed verbatim in Direct Mode (mapped to neutral proportions: `average hips`, `wide hips`, `straight hips`) and are sent as `(ref: girly/womanly/manly hips)` in LLM Mode and Appearance Summary.
+  - Standard width descriptors containing `wide` or `narrow` (e.g., `very narrow hips`, `narrow hips`, `wide hips`, `very wide hips`, `extremely wide hips`, `absurdly wide hips`) continue to pass through verbatim.
+
+### Changed
+- **Updated all 3 built-in default LLM base prompts** (`app/config_store.py`, `config/default_settings.json`):
+  - Updated `Default (Priority Order)`, `Concise Tag-Focused (SDXL / Pony / Illustrious)`, and `Descriptive Portrait Prose (Flux / SD3 / Natural)` to prohibit outputting covered/concealed underlayers unless displaced/open/visible and prohibit echoing `girly hips`, `womanly hips`, or `manly hips` verbatim while allowing `narrow`/`wide` hip terms directly.
+- **Unit tests** (`tests/test_prompt_builder.py`, `tests/test_genitals_and_visibility.py`): Added coverage for concealed clothing detection, displacement/opening/transparency/crop-top/`<extraBlockedParts>` visibility, gendered vs. width hip rules, and all 3 built-in base prompts.
+
+---
+
+## [v1.02] — 2026-12-28
 
 ### Added
 - **Reasoning effort control & tooltip** (`app/ui/settings_dialog.py`, `app/llm_client.py`, `app/models.py`, `app/config_store.py`, `config/default_settings.json`):

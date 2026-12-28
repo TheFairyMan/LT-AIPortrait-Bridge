@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from app.config_store import EMPTY_QUALITY_FALLBACK_INSTRUCTION
 from app.lt_enums import (
@@ -28,10 +28,10 @@ from app.lt_enums import (
     femininity_descriptor,
     format_displacement_list,
     format_gender_identity,
+    format_hip_description,
     format_subspecies,
     hair_length_descriptor,
     height_descriptor,
-    hip_size_descriptor,
     horn_length_descriptor,
     humanize_colour,
     humanize_token,
@@ -45,7 +45,7 @@ from app.lt_enums import (
     unique_colours,
     wing_size_descriptor,
 )
-from app.models import BodyCovering, CharacterRecord, RacePromptEntry, StylePreset
+from app.models import BodyCovering, CharacterRecord, ClothingItem, RacePromptEntry, StylePreset
 
 # Garments whose names indicate lower-body or full-body coverage (used to avoid false "no pants" warnings).
 _LOWER_COVERAGE_KEYWORDS = (
@@ -70,7 +70,77 @@ _LOWER_COVERAGE_KEYWORDS = (
     "kilt",
     "sarong",
 )
-_FULL_BODY_KEYWORDS = ("dress", "gown", "robe", "jumpsuit", "bodysuit", "catsuit", "onesie", "swimsuit")
+_FULL_BODY_KEYWORDS = (
+    "dress",
+    "gown",
+    "robe",
+    "jumpsuit",
+    "bodysuit",
+    "catsuit",
+    "onesie",
+    "swimsuit",
+    "leotard",
+    "kimono",
+    "yukata",
+    "habit",
+    "cassock",
+    "romper",
+    "overalls",
+)
+
+# Garment keywords matching ItemTag.TRANSPARENT or open-front/cupless/crotchless cuts
+# that do NOT conceal inner clothing layers underneath them.
+_TRANSPARENT_OR_OPEN_KEYWORDS = (
+    "transparent",
+    "sheer",
+    "see-through",
+    "see through",
+    "fishnet",
+    "mesh",
+    "translucent",
+    "cupless",
+    "open-cup",
+    "open cup",
+    "crotchless",
+    "open-crotch",
+    "open crotch",
+)
+
+# Outer TORSO_OVER garments that leave chest/stomach layers open or visible.
+_NON_CONCEALING_TORSO_OVER_KEYWORDS = (
+    "open ",
+    "open-",
+    "unbuttoned",
+    "shawl",
+    "cape",
+    "scarf",
+    "bolero",
+    "shrug",
+    "harness",
+    "pauldron",
+    "bandolier",
+    "apron",
+    "suspenders",
+)
+
+# Midriff-baring tops (matches CONCEALED_PARTIAL_TORSO_STOMACH_VISIBLE).
+_CROP_TOP_KEYWORDS = ("crop ", "cropped", "crop-top", "croptop", "midriff", "tube top", "bandeau")
+
+# Full-length leg garments (matches CONCEALED_ANKLES_FROM_TROUSERS).
+_LONG_TROUSER_KEYWORDS = (
+    "trousers",
+    "pants",
+    "jeans",
+    "slacks",
+    "breeches",
+    "leggings",
+    "sweatpants",
+    "joggers",
+    "chinos",
+    "hakama",
+    "tights",
+)
+_SHORT_OR_OPEN_LEG_KEYWORDS = ("shorts", "hotpants", "skirt", "miniskirt", "kilt", "loincloth", "sarong")
 
 _CUSTOM_EXPOSED_KEYWORDS = (
     "nude",
@@ -85,6 +155,14 @@ _CUSTOM_EXPOSED_KEYWORDS = (
     "exposed vagina",
     "genitals exposed",
 )
+
+
+@dataclass
+class ClothingVisibility:
+    """Result of evaluating outer-layer clothing concealment & displacement/opening."""
+    visible_items: List[ClothingItem] = field(default_factory=list)
+    covered_items: List[Tuple[ClothingItem, List[str]]] = field(default_factory=list)
+    revealed_by_displacement: Dict[int, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -106,6 +184,7 @@ class CharacterPromptSections:
     body_build_llm: List[str] = field(default_factory=list)
     clothing: List[str] = field(default_factory=list)
     clothing_slotted: List[str] = field(default_factory=list)
+    covered_clothing_slotted: List[str] = field(default_factory=list)
     missing_slots: List[str] = field(default_factory=list)
     exposed_genitals: List[str] = field(default_factory=list)
     exposed_genitals_llm: List[str] = field(default_factory=list)
@@ -307,23 +386,190 @@ def _dedupe_colours_for_name(name: str, raw_colours: List[str]) -> List[str]:
     return filtered or cleaned
 
 
-def format_clothing_items(char: CharacterRecord, include_slots: bool = False) -> List[str]:
-    """Return readable colour + item descriptions (with displacement states, no weapons)."""
-    lines: List[str] = []
-    for item in char.equipped_clothing:
-        name = item.display_name
-        cols = _dedupe_colours_for_name(name, item.colours)
-        col_text = _join_colours(cols)
-        desc = f"{col_text} {name}" if col_text else name
-        if item.is_displaced:
-            disp_txt = format_displacement_list(item.displaced_types)
-            if disp_txt:
-                desc = f"{desc} ({disp_txt})"
-        if include_slots and item.slot:
-            lines.append(f"[{item.slot.upper()}] {desc}")
+def _is_transparent_or_open(item: ClothingItem) -> bool:
+    """True if garment name/ID indicates sheer/transparent or open-cut construction."""
+    blob = f"{item.display_name} {item.item_id}".lower()
+    return any(kw in blob for kw in _TRANSPARENT_OR_OPEN_KEYWORDS)
+
+
+def _slots_concealed_by_garment(item: ClothingItem) -> Tuple[Set[str], Set[str]]:
+    """Return (currently_concealed_slots, revealed_by_displacement_slots) for one garment.
+
+    Modeled on Lilith's Throne's ``PresetConcealmentLists.java`` and
+    ``CharacterInventory.getInventorySlotsConcealed()``:
+    - Transparent / open-cut garments do not conceal inner slots.
+    - Active displacements in ``<displacedList>`` lift concealment for affected slots.
+    """
+    slot = (item.slot or "").strip().upper()
+    name_lower = item.display_name.lower()
+    if not slot or _is_transparent_or_open(item):
+        return set(), set()
+
+    base_concealed: Set[str] = set()
+    # Trousers' ankle/sock concealment is only lifted by pulling them up/down/off/opening,
+    # whereas unzipping only exposes the groin/penis (CONCEALED_UNZIPS_GROIN).
+    ankle_slots: Set[str] = set()
+
+    if slot == "TORSO_OVER":
+        if not any(kw in name_lower for kw in _NON_CONCEALING_TORSO_OVER_KEYWORDS):
+            base_concealed.update({"CHEST", "NIPPLE", "PIERCING_NIPPLE", "STOMACH", "PIERCING_STOMACH"})
+        if any(kw in name_lower for kw in _FULL_BODY_KEYWORDS):
+            base_concealed.update({"GROIN", "PENIS", "VAGINA", "ANUS", "PIERCING_PENIS", "PIERCING_VAGINA"})
+
+    elif slot == "TORSO_UNDER":
+        base_concealed.update({"CHEST", "NIPPLE", "PIERCING_NIPPLE"})
+        if not any(kw in name_lower for kw in _CROP_TOP_KEYWORDS):
+            base_concealed.update({"STOMACH", "PIERCING_STOMACH"})
+        if any(kw in name_lower for kw in _FULL_BODY_KEYWORDS):
+            base_concealed.update({"GROIN", "PENIS", "VAGINA", "ANUS", "PIERCING_PENIS", "PIERCING_VAGINA"})
+
+    elif slot == "STOMACH":
+        base_concealed.add("PIERCING_STOMACH")
+        if "overbust" in name_lower or any(kw in name_lower for kw in ("bodysuit", "catsuit", "swimsuit", "leotard")):
+            base_concealed.update({"CHEST", "NIPPLE", "PIERCING_NIPPLE"})
+        if any(kw in name_lower for kw in ("bodysuit", "catsuit", "swimsuit", "leotard")):
+            base_concealed.update({"GROIN", "PENIS", "VAGINA", "ANUS", "PIERCING_PENIS", "PIERCING_VAGINA"})
+
+    elif slot == "CHEST":
+        base_concealed.update({"NIPPLE", "PIERCING_NIPPLE"})
+
+    elif slot == "LEG":
+        base_concealed.update({"GROIN", "PENIS", "VAGINA", "ANUS", "PIERCING_PENIS", "PIERCING_VAGINA"})
+        is_long_trouser = (
+            any(kw in name_lower for kw in _LONG_TROUSER_KEYWORDS)
+            and not any(kw in name_lower for kw in _SHORT_OR_OPEN_LEG_KEYWORDS)
+        )
+        if is_long_trouser:
+            ankle_slots.update({"ANKLE", "SOCK"})
+
+    elif slot == "GROIN":
+        base_concealed.update({"PENIS", "VAGINA", "ANUS", "PIERCING_PENIS", "PIERCING_VAGINA"})
+
+    elif slot == "FOOT":
+        if any(kw in name_lower for kw in ("boot", "boots", "greaves")):
+            ankle_slots.add("ANKLE")
+
+    elif slot == "HAND":
+        if (
+            any(kw in name_lower for kw in ("glove", "gloves", "gauntlet", "mitten"))
+            and not any(kw in name_lower for kw in ("fingerless", "sleeve", "wrap", "wrist"))
+        ):
+            base_concealed.add("FINGER")
+
+    # Never mark a garment as concealing its own slot
+    base_concealed.discard(slot)
+    ankle_slots.discard(slot)
+
+    active_disp = {
+        (dt or "").strip().upper()
+        for dt in item.displaced_types
+        if (dt or "").strip().upper() not in {"", "NONE", "REMOVE_OR_EQUIP"}
+    }
+
+    currently_concealed: Set[str] = set()
+    revealed_by_disp: Set[str] = set()
+
+    if base_concealed:
+        if active_disp:
+            revealed_by_disp.update(base_concealed)
         else:
-            lines.append(desc)
-    return lines
+            currently_concealed.update(base_concealed)
+
+    if ankle_slots:
+        if active_disp & {"PULLS_UP", "PULLS_DOWN", "PULLS_OFF", "OPEN"}:
+            revealed_by_disp.update(ankle_slots)
+        else:
+            currently_concealed.update(ankle_slots)
+
+    return currently_concealed, revealed_by_disp
+
+
+def analyze_clothing_visibility(char: CharacterRecord) -> ClothingVisibility:
+    """Classify equipped garments into visible vs. covered/concealed layers.
+
+    Tracks:
+    - Which outer garments conceal each inner slot.
+    - When an outer garment's active displacement/opening lifts concealment and reveals
+      the inner layer underneath.
+    - Optional ``<extraBlockedParts>`` slot concealments from the save XML.
+    """
+    vis = ClothingVisibility()
+    if not char.equipped_clothing:
+        return vis
+
+    concealed_by: Dict[str, List[str]] = {}
+    revealed_by: Dict[str, List[str]] = {}
+
+    for slot_name in char.extra_concealed_slots:
+        s_up = (slot_name or "").strip().upper()
+        if s_up:
+            concealed_by.setdefault(s_up, []).append("extra concealment")
+
+    for outer in char.equipped_clothing:
+        concealed_slots, revealed_slots = _slots_concealed_by_garment(outer)
+        outer_label = f"[{outer.slot.upper()}] {outer.display_name}" if outer.slot else outer.display_name
+        for s in concealed_slots:
+            concealed_by.setdefault(s, []).append(outer_label)
+        if revealed_slots:
+            disp_txt = format_displacement_list(outer.displaced_types)
+            rev_note = f"{disp_txt} {outer.display_name}".strip() if disp_txt else outer.display_name
+            for s in revealed_slots:
+                revealed_by.setdefault(s, []).append(rev_note)
+
+    for item in char.equipped_clothing:
+        slot_up = (item.slot or "").strip().upper()
+        coverers = concealed_by.get(slot_up, [])
+        if coverers:
+            vis.covered_items.append((item, list(coverers)))
+        else:
+            vis.visible_items.append(item)
+            if slot_up in revealed_by:
+                vis.revealed_by_displacement[id(item)] = list(revealed_by[slot_up])
+
+    return vis
+
+
+def _format_single_clothing_item(
+    item: ClothingItem,
+    include_slots: bool = False,
+    revealed_under: Optional[List[str]] = None,
+) -> str:
+    """Format one garment with deduplicated colours, displacement state, and optional reveal note."""
+    name = item.display_name
+    cols = _dedupe_colours_for_name(name, item.colours)
+    col_text = _join_colours(cols)
+    desc = f"{col_text} {name}" if col_text else name
+    notes: List[str] = []
+    if item.is_displaced:
+        disp_txt = format_displacement_list(item.displaced_types)
+        if disp_txt:
+            notes.append(disp_txt)
+    if revealed_under:
+        notes.append(f"visible under {', '.join(revealed_under)}")
+    if notes:
+        desc = f"{desc} ({'; '.join(notes)})"
+    if include_slots and item.slot:
+        return f"[{item.slot.upper()}] {desc}"
+    return desc
+
+
+def format_clothing_items(
+    char: CharacterRecord,
+    include_slots: bool = False,
+    visible_only: bool = False,
+) -> List[str]:
+    """Return readable colour + item descriptions (with displacement states, no weapons)."""
+    if visible_only:
+        vis = analyze_clothing_visibility(char)
+        return [
+            _format_single_clothing_item(
+                item,
+                include_slots=include_slots,
+                revealed_under=vis.revealed_by_displacement.get(id(item)) if include_slots else None,
+            )
+            for item in vis.visible_items
+        ]
+    return [_format_single_clothing_item(item, include_slots=include_slots) for item in char.equipped_clothing]
 
 
 def _garment_covers_genitals(item) -> tuple[bool, bool]:
@@ -672,10 +918,11 @@ def extract_prompt_sections(
         sections.body_build.append("flat chest")
         sections.body_build_llm.append("flat chest")
 
-    hip_txt = f"{hip_size_descriptor(char.hip_size)} hips"
+    hip_prompt = format_hip_description(char.hip_size, include_ref=False)
+    hip_llm = format_hip_description(char.hip_size, include_ref=True)
     ass_txt = f"{ass_size_descriptor(char.ass_size)} ass"
-    sections.body_build.extend([hip_txt, ass_txt])
-    sections.body_build_llm.extend([hip_txt, ass_txt])
+    sections.body_build.extend([hip_prompt, ass_txt])
+    sections.body_build_llm.extend([hip_llm, ass_txt])
 
     extra_anatomy: List[str] = []
     if char.tail_type and char.tail_type.upper() != "NONE":
@@ -711,14 +958,34 @@ def extract_prompt_sections(
             sections.clothing_slotted.append("unclothed / simple portrait attire")
     else:
         sections.is_custom_clothes = False
-        equipped = format_clothing_items(char, include_slots=False)
-        equipped_slotted = format_clothing_items(char, include_slots=True)
+        cloth_vis = analyze_clothing_visibility(char)
+        equipped_visible = [
+            _format_single_clothing_item(item, include_slots=False)
+            for item in cloth_vis.visible_items
+        ]
+        equipped_visible_slotted = [
+            _format_single_clothing_item(
+                item,
+                include_slots=True,
+                revealed_under=cloth_vis.revealed_by_displacement.get(id(item)),
+            )
+            for item in cloth_vis.visible_items
+        ]
+        covered_slotted = [
+            f"{_format_single_clothing_item(item, include_slots=True)} (covered by {', '.join(coverers)})"
+            for item, coverers in cloth_vis.covered_items
+        ]
         missing, undress_state = analyze_missing_clothing_slots(char)
         sections.missing_slots = missing
         sections.undress_state = undress_state
-        if equipped:
-            sections.clothing.extend(equipped)
-            sections.clothing_slotted.extend(equipped_slotted)
+        sections.covered_clothing_slotted = covered_slotted
+        if equipped_visible:
+            sections.clothing.extend(equipped_visible)
+            sections.clothing_slotted.extend(equipped_visible_slotted)
+        elif char.equipped_clothing:
+            # All items are covered (e.g., via extraBlockedParts)
+            sections.clothing.append("concealed clothing")
+            sections.clothing_slotted.append("concealed clothing")
         else:
             sections.clothing.append("nude, no clothes equipped")
             sections.clothing_slotted.append("nude (no clothes equipped)")
@@ -902,9 +1169,15 @@ def build_llm_messages(
     user_lines.extend([
         f"2. Head & Face: {'; '.join(sec.head_face)}",
         f"3. Body & Build: {'; '.join(sec.body_build_llm or sec.body_build)}",
-        "   (Reference only: any '(ref: ... cm)' height/length or '(ref: ...-cup)' bust labels are ONLY to help judge exact size/proportion when descriptors overlap — do NOT include raw cm numbers or cup sizes in the final prompt.)",
+        "   (Reference only: any '(ref: ... cm)' height/length, '(ref: ...-cup)' bust, or '(ref: girly/womanly/manly hips)' labels are ONLY to help judge exact size/proportion — do NOT include raw cm numbers, cup sizes, or the phrases 'girly hips', 'womanly hips', or 'manly hips' verbatim in the final prompt. Standard width hip descriptors such as 'narrow hips', 'wide hips', 'very wide hips', etc. may be used directly.)",
         f"4. {cloth_label}: {'; '.join(sec.clothing_slotted)}",
     ])
+    if not sec.is_custom_clothes and sec.covered_clothing_slotted:
+        user_lines.append(
+            "   Covered / Concealed Underlayers (reference only — hidden beneath outer garments; "
+            "do NOT include in the final prompt unless displaced/open/visible): "
+            f"{'; '.join(sec.covered_clothing_slotted)}"
+        )
     if sec.equipped_weapons:
         user_lines.append(
             f"   Equipped Weapons (include holding/equipped): {'; '.join(sec.equipped_weapons)}"
@@ -968,11 +1241,22 @@ def build_disambiguation_summary(
         f"Equipped Clothing ({sec.undress_state}):",
     ]
     if char.equipped_clothing:
+        cloth_vis = analyze_clothing_visibility(char)
+        covered_map = {id(item): coverers for item, coverers in cloth_vis.covered_items}
         for item in char.equipped_clothing:
             cols = _dedupe_colours_for_name(item.display_name, item.colours)
             col_txt = f" ({', '.join(cols)})" if cols else ""
-            disp_txt = f" [{format_displacement_list(item.displaced_types)}]" if item.is_displaced else ""
-            lines.append(f"  - [{item.slot}] {item.display_name}{col_txt}{disp_txt}")
+            tags: List[str] = []
+            if item.is_displaced:
+                disp_txt = format_displacement_list(item.displaced_types)
+                if disp_txt:
+                    tags.append(disp_txt)
+            if id(item) in covered_map:
+                tags.append(f"covered by {', '.join(covered_map[id(item)])}")
+            elif id(item) in cloth_vis.revealed_by_displacement:
+                tags.append(f"visible under {', '.join(cloth_vis.revealed_by_displacement[id(item)])}")
+            tag_txt = f" [{' | '.join(tags)}]" if tags else ""
+            lines.append(f"  - [{item.slot}] {item.display_name}{col_txt}{tag_txt}")
     else:
         lines.append("  (none — nude)")
 

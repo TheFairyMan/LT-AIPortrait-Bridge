@@ -133,6 +133,7 @@ class CharacterRecord:
     # Coverings & clothing
     coverings: Dict[str, BodyCovering] = field(default_factory=dict)
     equipped_clothing: List[ClothingItem] = field(default_factory=list)
+    extra_concealed_slots: List[str] = field(default_factory=list)
     equipped_weapons: List[str] = field(default_factory=list)
 
     @property

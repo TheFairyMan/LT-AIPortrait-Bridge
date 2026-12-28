@@ -1,6 +1,7 @@
 """Unit tests for prompt_builder module."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -9,9 +10,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.config_store import BUILTIN_STYLES, DEFAULT_BASE_PROMPT
+from app.config_store import BUILTIN_BASE_PROMPTS, BUILTIN_STYLES, DEFAULT_BASE_PROMPT
+from app.lt_enums import format_hip_description
 from app.models import BodyCovering, CharacterRecord, ClothingItem, StylePreset
 from app.prompt_builder import (
+    analyze_clothing_visibility,
     build_direct_prompt,
     build_disambiguation_summary,
     build_llm_messages,
@@ -178,6 +181,78 @@ class TestPromptBuilder(unittest.TestCase):
         prompt_with_bust = build_direct_prompt(frances, _style("danbooru_tags"))
         self.assertIn("small breasts", prompt_with_bust)
         self.assertNotIn("b-cup", prompt_with_bust)
+
+    def test_gendered_hip_descriptors_are_ref_only_while_wide_narrow_pass_through(self) -> None:
+        # Direct helper checks for girly, womanly, manly vs narrow/wide
+        self.assertEqual(format_hip_description(3, include_ref=False), "average hips")
+        self.assertEqual(format_hip_description(3, include_ref=True), "average hips (ref: girly hips)")
+        self.assertEqual(format_hip_description(4, include_ref=False), "wide hips")
+        self.assertEqual(format_hip_description(4, include_ref=True), "wide hips (ref: womanly hips)")
+        self.assertEqual(format_hip_description("manly hips", include_ref=False), "straight hips")
+        self.assertEqual(format_hip_description("manly hips", include_ref=True), "straight hips (ref: manly hips)")
+
+        # Width descriptors with narrow/wide pass through verbatim (no ref wrapper)
+        for hip_val, expected in (
+            (1, "very narrow hips"),
+            (2, "narrow hips"),
+            (5, "very wide hips"),
+            (6, "extremely wide hips"),
+            (7, "absurdly wide hips"),
+        ):
+            self.assertEqual(format_hip_description(hip_val, include_ref=False), expected)
+            self.assertEqual(format_hip_description(hip_val, include_ref=True), expected)
+        self.assertEqual(format_hip_description("wide hips", include_ref=True), "wide hips")
+
+        # Trap character with hip_size=3 (girly) must NOT get 'girly hips' in direct prompt
+        trap_char = CharacterRecord(
+            char_id="101,Trap",
+            source_tag="NPC",
+            subspecies="RABBIT_MORPH",
+            gender_identity="F_P_TRAP",
+            femininity=90,
+            hip_size=3,
+        )
+        direct = build_direct_prompt(trap_char, _style("danbooru_tags")).lower()
+        self.assertNotIn("girly hips", direct)
+        self.assertIn("average hips", direct)
+
+        _, usr_msg = build_llm_messages(trap_char, DEFAULT_BASE_PROMPT, _style("natural_english"))
+        self.assertIn("average hips (ref: girly hips)", usr_msg)
+        self.assertIn("do NOT include raw cm numbers, cup sizes, or the phrases 'girly hips', 'womanly hips', or 'manly hips'", usr_msg)
+
+        summary = build_disambiguation_summary(trap_char)
+        self.assertIn("ref: girly hips", summary)
+
+        # Character with hip_size=5 (very wide) sends 'very wide hips' as-is in both modes
+        trap_char.hip_size = 5
+        self.assertIn("very wide hips", build_direct_prompt(trap_char, _style("danbooru_tags")).lower())
+        _, usr_wide = build_llm_messages(trap_char, DEFAULT_BASE_PROMPT, _style("natural_english"))
+        self.assertIn("very wide hips", usr_wide)
+        self.assertNotIn("ref: very wide", usr_wide)
+
+    def test_all_three_builtin_base_prompts_include_concealment_and_hip_rules(self) -> None:
+        self.assertEqual(len(BUILTIN_BASE_PROMPTS), 3)
+        default_json = json.loads((ROOT / "config" / "default_settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(default_json["prompt"]["base_prompt"], DEFAULT_BASE_PROMPT)
+
+        for preset in BUILTIN_BASE_PROMPTS:
+            txt = preset["text"].lower()
+            # Concealed/covered clothing rules
+            self.assertIn("covered/concealed", txt)
+            self.assertIn("displaced", txt)
+            # Gendered hip rules + wide/narrow allowance
+            self.assertIn("girly", txt)
+            self.assertIn("womanly", txt)
+            self.assertIn("manly", txt)
+            self.assertIn("narrow", txt)
+            self.assertIn("wide", txt)
+            # Existing core rules preserved
+            self.assertIn("otoko no ko", txt)
+            self.assertIn("feminine female", txt)
+            self.assertIn("ass", txt)
+            self.assertIn("rear", txt)
+            self.assertIn("sizeable", txt)
+            self.assertIn("quality", txt)
 
 
 if __name__ == "__main__":
