@@ -146,7 +146,7 @@ class TestSlimeGenderRaceAndWeapons(unittest.TestCase):
             char_id="120,Alraune",
             source_tag="NPC",
             subspecies="WarWar_alraune_subspecies_alraune",
-            torso_type="HUMAN",
+            torso_type="WarWar_alraune_torso",
             eye_type="WarWar_alraune_eye",
             hair_type="WarWar_alraune_hair",
             hair_length_cm=25,

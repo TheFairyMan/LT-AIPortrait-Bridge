@@ -200,6 +200,8 @@ def humanize_colour(raw: str) -> str:
 
     text = text.replace("_", " ")
     text = re.sub(r"\s+", " ", text).strip().lower()
+    if text in {"none", "null", "transparent"}:
+        return ""
 
     # Improve common LT ordering like "red light" -> "light red", "pink dark" -> "dark pink"
     tokens = text.split()
@@ -484,8 +486,8 @@ def hip_size_descriptor(value: int) -> str:
 GENDERED_HIP_DESCRIPTORS = {"girly", "womanly", "manly"}
 
 _GENDERED_HIP_NEUTRAL_FALLBACK: Dict[str, str] = {
-    "girly": "average",
-    "womanly": "wide",
+    "girly": "softly curved",
+    "womanly": "curvy",
     "manly": "straight",
 }
 

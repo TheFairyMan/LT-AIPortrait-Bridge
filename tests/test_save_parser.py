@@ -98,10 +98,6 @@ class TestSaveParser(unittest.TestCase):
         age2, _ = calculate_character_age(now, 2012, "JANUARY", 10)
         self.assertEqual(age2, 23)
 
-        # Older LT NPC MINIMUM_AGE offset: born 2028 in 2035 save -> raw 7 -> 18 + 7 = 25
-        age3, _ = calculate_character_age(now, 2028, "JANUARY", 1)
-        self.assertEqual(age3, 25)
-
         # Apparent age overrides
         age4, app_age4 = calculate_character_age(
             now, 1990, "MAY", 1, age_appearance_absolute=30

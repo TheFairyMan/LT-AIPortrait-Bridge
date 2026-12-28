@@ -229,6 +229,32 @@ def _slime_covering_phrase(cov: BodyCovering, noun: str = "slime") -> str:
     return " ".join(bits)
 
 
+_ELEMENTAL_COVERING_PREFIXES = (
+    "SLIME_",
+    "FIRE_",
+    "ICE_",
+    "WATER_",
+    "AIR_",
+    "EARTH_",
+    "ARCANE_",
+    "STONE_",
+    "RUBBER_",
+)
+
+
+def _is_elemental_covering_key(key: str) -> bool:
+    return key.startswith(_ELEMENTAL_COVERING_PREFIXES)
+
+
+def _is_eye_covering(key: str, cov: BodyCovering) -> bool:
+    """True when a BodyCovering entry actually represents eye irises (never skin)."""
+    if (cov.modifier or "").strip().upper() == "EYE":
+        return True
+    if (cov.pattern or "").strip().upper().startswith("EYE_IRISES"):
+        return True
+    return key.startswith("EYE_") or key.endswith("_EYE") or "_EYE_" in key
+
+
 def _find_hair_covering(char: CharacterRecord) -> BodyCovering | None:
     if _is_slime_material(char):
         slime_hair = _find_first_covering(char, ("SLIME_MAIN_HAIR", "SLIME_HAIR", "SLIME_MAIN_SKIN"))
@@ -240,7 +266,7 @@ def _find_hair_covering(char: CharacterRecord) -> BodyCovering | None:
             if candidate in char.coverings and "HAIR" in candidate:
                 return char.coverings[candidate]
     for key, cov in char.coverings.items():
-        if key.startswith("BODY_HAIR_") or key.startswith("PUBIC_HAIR_") or key.startswith("SLIME_"):
+        if key.startswith("BODY_HAIR_") or key.startswith("PUBIC_HAIR_") or _is_elemental_covering_key(key):
             continue
         if key.startswith("HAIR_") or key.endswith("_HAIR"):
             return cov
@@ -248,36 +274,62 @@ def _find_hair_covering(char: CharacterRecord) -> BodyCovering | None:
 
 
 def _find_eye_covering(char: CharacterRecord) -> BodyCovering | None:
-    """Locate eye iris covering reliably for slime, vanilla, AND prefixed/modded types."""
+    """Locate eye iris covering reliably for slime, vanilla, AND prefixed/modded types.
+
+    Checks ``EYE_<eye_type>`` (e.g. ``EYE_HUMAN``, ``EYE_DEMON_COMMON``, ``EYE_FOX_MORPH``)
+    before raw ``<eye_type>`` so ``<eye type="HUMAN"/>`` never accidentally matches the
+    ``HUMAN`` skin covering.
+    """
     if _is_slime_material(char):
         slime_eye = _find_first_covering(char, ("SLIME_EYE_IRIS", "SLIME_MAIN_SKIN"))
         if slime_eye is not None:
             return slime_eye
 
-    excluded = {"EYE_PUPILS", "EYE_SCLERA", "SLIME_EYE_PUPIL", "SLIME_EYE_SCLERA"}
+    excluded = {
+        "EYE_PUPILS",
+        "EYE_SCLERA",
+        "SLIME_EYE_PUPIL",
+        "SLIME_EYE_SCLERA",
+        "FIRE_EYE_PUPIL",
+        "FIRE_EYE_SCLERA",
+        "STONE_EYE_PUPIL",
+        "STONE_EYE_SCLERA",
+        "RUBBER_EYE_PUPIL",
+        "RUBBER_EYE_SCLERA",
+    }
+    mat_upper = (char.body_material or "FLESH").strip().upper()
 
-    # 1. Exact match against <eye type="..."/>
+    # 1. Prefer EYE_<eye_type> (vanilla LT convention: eye type="HUMAN" -> EYE_HUMAN,
+    #    "DEMON_COMMON" -> EYE_DEMON_COMMON, "FOX_MORPH" -> EYE_FOX_MORPH)
     eye_type_key = (char.eye_type or "").strip().upper()
-    if eye_type_key and eye_type_key in char.coverings and eye_type_key not in excluded:
-        return char.coverings[eye_type_key]
+    if eye_type_key:
+        prefixed_key = f"EYE_{eye_type_key}"
+        if prefixed_key in char.coverings and prefixed_key not in excluded:
+            return char.coverings[prefixed_key]
+        # Exact match for prefixed/modded eye IDs (e.g. innoxia_raptor_eye, innoxia_sheep_eye),
+        # guarded so non-eye coverings like HUMAN skin are never returned.
+        if eye_type_key in char.coverings and eye_type_key not in excluded:
+            cand = char.coverings[eye_type_key]
+            if _is_eye_covering(eye_type_key, cand):
+                return cand
 
-    # 2. Match explicit iris pattern
+    # 2. Match explicit iris pattern (ignoring unused elemental material coverings on FLESH bodies)
     for key, cov in char.coverings.items():
-        if key in excluded:
+        if key in excluded or (mat_upper == "FLESH" and _is_elemental_covering_key(key)):
             continue
-        if (cov.pattern or "").strip().upper() == "EYE_IRISES":
+        if (cov.pattern or "").strip().upper().startswith("EYE_IRISES"):
             return cov
 
-    # 3. Match explicit EYE modifier (excluding pupils/sclera)
+    # 3. Match explicit EYE modifier (excluding pupils/sclera/unused elemental coverings)
     for key, cov in char.coverings.items():
-        if key in excluded:
+        if key in excluded or (mat_upper == "FLESH" and _is_elemental_covering_key(key)):
             continue
         if (cov.modifier or "").strip().upper() == "EYE":
             return cov
 
     # 4. Prefix / suffix / substring fallback for modded covering IDs
     for key, cov in char.coverings.items():
-        if key in excluded:
+        if key in excluded or (mat_upper == "FLESH" and _is_elemental_covering_key(key)):
             continue
         if key.startswith("EYE_") or key.endswith("_EYE") or "_EYE_" in key:
             return cov
@@ -325,35 +377,48 @@ def find_matching_race_prompts(
 
 
 def _find_skin_covering(char: CharacterRecord) -> BodyCovering | None:
-    """Resolve active skin covering, preferring race/mod-specific *_SKIN over leftover HUMAN."""
+    """Resolve active torso skin covering respecting ``<torso type="..."/>``.
+
+    - When ``torso_type == "HUMAN"`` (e.g., mouse-girl with human skin and a pink mouse tail),
+      prefers ``HUMAN`` skin so tail/part-only coverings like ``innoxia_mouse_skin`` do not
+      override torso skin.
+    - When ``torso_type`` is non-human (e.g. ``WarWar_alraune_torso``, ``GURETO_nomu_torso``,
+      ``DEMON_COMMON``), prioritizes the matching race/mod ``*_SKIN`` covering over leftover
+      ``HUMAN`` template entries.
+    """
     torso_key = (char.torso_type or "").strip().upper()
     if torso_key in char.coverings and "SKIN" in torso_key:
         return char.coverings[torso_key]
 
-    # Match modded/racial skins like WARWAR_ALRAUNE_SKIN or GURETO_NOMU_SKIN before leftover HUMAN.
-    sub_key = (char.subspecies or "").strip().upper()
-    sub_match = re.match(r"^([A-Z0-9]+)_([A-Z0-9]+)_SUBSPECIES_", sub_key)
-    if sub_match:
-        author, race = sub_match.group(1), sub_match.group(2)
-        for key, cov in char.coverings.items():
-            if key.startswith(f"{author}_{race}_") and key.endswith("_SKIN") and not key.startswith("SLIME_"):
-                return cov
-        for key, cov in char.coverings.items():
-            if f"_{race}_" in key and key.endswith("_SKIN") and not key.startswith("SLIME_"):
-                return cov
+    if torso_key in {"", "HUMAN"}:
+        if "HUMAN" in char.coverings:
+            return char.coverings["HUMAN"]
 
-    # Also match torso author/race prefix (e.g. GURETO_NOMU_TORSO -> GURETO_NOMU_SKIN)
+    # Match torso author/race prefix (e.g. WarWar_alraune_torso -> WARWAR_ALRAUNE_SKIN,
+    # GURETO_nomu_torso -> GURETO_NOMU_SKIN, DEMON_COMMON -> DEMON_SKIN)
     if torso_key and torso_key not in {"HUMAN", "NONE"}:
         torso_base = re.sub(r"_TORSO.*$", "", torso_key)
-        for candidate in (f"{torso_base}_SKIN",):
-            if candidate in char.coverings:
+        for candidate in (f"{torso_base}_SKIN", f"{torso_base.split('_')[0]}_SKIN"):
+            if candidate in char.coverings and not _is_elemental_covering_key(candidate):
                 return char.coverings[candidate]
+
+        # Match modded/racial skins like WARWAR_ALRAUNE_SKIN or GURETO_NOMU_SKIN
+        sub_key = (char.subspecies or "").strip().upper()
+        sub_match = re.match(r"^([A-Z0-9]+)_([A-Z0-9]+)_SUBSPECIES_", sub_key)
+        if sub_match:
+            author, race = sub_match.group(1), sub_match.group(2)
+            for key, cov in char.coverings.items():
+                if key.startswith(f"{author}_{race}_") and key.endswith("_SKIN") and not _is_elemental_covering_key(key):
+                    return cov
+            for key, cov in char.coverings.items():
+                if f"_{race}_" in key and key.endswith("_SKIN") and not _is_elemental_covering_key(key):
+                    return cov
 
     for key in ("HUMAN", "DEMON_SKIN", "SKIN"):
         if key in char.coverings:
             return char.coverings[key]
     for key, cov in char.coverings.items():
-        if (key.endswith("_SKIN") or "_SKIN_" in key) and not key.startswith("SLIME_"):
+        if (key.endswith("_SKIN") or "_SKIN_" in key) and not _is_elemental_covering_key(key):
             return cov
     return None
 
@@ -1235,11 +1300,18 @@ def build_disambiguation_summary(
         f"Level: {char.level}   |   History: {humanize_token(char.history) or '—'}",
         "",
         "Appearance Summary:",
+        f"  Core / Skin: {', '.join(sec.core_identity) or '—'}  (material: {humanize_token(char.body_material) or 'flesh'})",
         f"  Head/Face: {', '.join(sec.head_face) or '—'}",
         f"  Body/Build: {', '.join(sec.body_build_llm or sec.body_build) or '—'}",
+    ]
+    if char.personality_traits:
+        traits_txt = ", ".join(humanize_token(t) for t in char.personality_traits if humanize_token(t))
+        if traits_txt:
+            lines.append(f"  Personality / Vibe: {traits_txt}")
+    lines.extend([
         "",
         f"Equipped Clothing ({sec.undress_state}):",
-    ]
+    ])
     if char.equipped_clothing:
         cloth_vis = analyze_clothing_visibility(char)
         covered_map = {id(item): coverers for item, coverers in cloth_vis.covered_items}

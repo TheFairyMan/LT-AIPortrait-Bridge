@@ -51,6 +51,10 @@ The compiled app will appear under `dist/AIPortrait-Bridge/AIPortrait-Bridge.exe
 
 ---
 
+## How To Use
+
+1. Soon...
+
 ## Key Features
 - **Save Scanner & Loader**: Scans `data/saves/` (or any manually picked save folder/XML), classifies `AutoSave_*.xml`, `QuickSave_*.xml`, and manual saves, calculates character ages from `<coreInfo><date .../></coreInfo>`, and automatically selects the most recently modified save on scan/refresh.
 - **Base Game & Modded Content Friendly**: Supports official *Lilith's Throne* races, body materials, and prefixed IDs (such as `SLIME` / `SLIME_MAIN_*` for `bodyMaterial="SLIME"`, plus built-in `innoxia_*` / `dsg_*` / `norin_*` content) as well as third-party race and content mods—tested/referenced against **GURETO** (`nomu`) and **WarWar** (`alraune`) mod structures. Handles arbitrary `<author>_<race>_subspecies_<subspecies>` names, modded `*_skin`, `*_hair`, and `*_eye` covering types (preferring race-specific skins over leftover `HUMAN` template entries), and modded clothing/colour namespaces (e.g., `Phobos_*`).

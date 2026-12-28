@@ -153,8 +153,69 @@ class TestPromptBuilder(unittest.TestCase):
         summary = build_disambiguation_summary(hart)
         self.assertIn("115 cm", summary)
         self.assertIn("ref: E-cup", summary)
+        self.assertIn("Core / Skin:", summary)
         self.assertNotIn("forties", identity_text)
         self.assertNotIn("forties", user_msg.lower())
+
+    def test_human_eye_type_uses_eye_human_not_skin_and_skips_covering_none_makeup(self) -> None:
+        nadeko_like = CharacterRecord(
+            char_id="PlayerCharacter",
+            source_tag="playerCharacter",
+            name_feminine="Nadeko",
+            subspecies="innoxia_mouse_subspecies_mouse",
+            gender_identity="F_V_B_FEMALE",
+            femininity=96,
+            torso_type="HUMAN",
+            eye_type="HUMAN",
+            pupil_shape="ROUND",
+            hair_type="HUMAN",
+            hair_style="HIME_CUT",
+            hair_length_cm=95,
+            hip_size=3,
+            personality_traits=["KIND", "CONFIDENT"],
+            coverings={
+                "INNOXIA_MOUSE_SKIN": BodyCovering(covering_type="INNOXIA_MOUSE_SKIN", c1="SKIN_PINK_PALE", modifier="SMOOTH", pattern="NONE"),
+                "HUMAN": BodyCovering(covering_type="HUMAN", c1="SKIN_PORCELAIN", c2="SKIN_LIGHT", modifier="SMOOTH", pattern="NONE"),
+                "EYE_HUMAN": BodyCovering(covering_type="EYE_HUMAN", c1="Phobos_blue lilac", c2="EYE_BROWN", modifier="EYE", pattern="EYE_IRISES"),
+                "HAIR_HUMAN": BodyCovering(covering_type="HAIR_HUMAN", c1="COVERING_JET_BLACK", c2="COVERING_BROWN", modifier="SMOOTH", pattern="NONE"),
+                "MAKEUP_LIPSTICK": BodyCovering(covering_type="MAKEUP_LIPSTICK", c1="COVERING_NONE", modifier="GLOSSY", pattern="NONE"),
+            },
+        )
+        sec = extract_prompt_sections(nadeko_like)
+        core_text = ", ".join(sec.core_identity).lower()
+        head_text = ", ".join(sec.head_face).lower()
+
+        # Torso is HUMAN -> porcelain skin (not mouse-tail pale pink skin!)
+        self.assertIn("porcelain skin", core_text)
+        self.assertNotIn("pale pink skin", core_text)
+        # Eye type HUMAN -> EYE_HUMAN (not HUMAN skin porcelain and light!)
+        self.assertIn("blue lilac and brown eyes", head_text)
+        self.assertNotIn("porcelain and light eyes", head_text)
+        # COVERING_NONE lipstick must be omitted completely
+        self.assertNotIn("none lipstick", head_text)
+        self.assertNotIn("lipstick", head_text)
+
+        # Disambiguation summary displays skin/core & personality traits
+        summary = build_disambiguation_summary(nadeko_like)
+        self.assertIn("Core / Skin:", summary)
+        self.assertIn("porcelain skin", summary)
+        self.assertIn("blue lilac and brown eyes", summary)
+        self.assertIn("Personality / Vibe: kind, confident", summary)
+
+        # Demon eye type DEMON_COMMON -> EYE_DEMON_COMMON (not EYE_HUMAN)
+        demon_eyes = CharacterRecord(
+            char_id="134,DominionAlleywayAttacker",
+            source_tag="NPC",
+            subspecies="HALF_DEMON",
+            eye_type="DEMON_COMMON",
+            pupil_shape="VERTICAL",
+            coverings={
+                "EYE_HUMAN": BodyCovering(covering_type="EYE_HUMAN", c1="EYE_BLUE", modifier="EYE", pattern="EYE_IRISES"),
+                "EYE_DEMON_COMMON": BodyCovering(covering_type="EYE_DEMON_COMMON", c1="EYE_ORANGE", c2="EYE_BLACK", modifier="EYE", pattern="EYE_IRISES"),
+            },
+        )
+        demon_head = ", ".join(extract_prompt_sections(demon_eyes).head_face).lower()
+        self.assertIn("orange and black eyes with vertical pupils", demon_head)
 
     def test_trap_gender_uses_1boy_otoko_no_ko_and_keeps_breast_data(self) -> None:
         frances = CharacterRecord(
@@ -184,10 +245,10 @@ class TestPromptBuilder(unittest.TestCase):
 
     def test_gendered_hip_descriptors_are_ref_only_while_wide_narrow_pass_through(self) -> None:
         # Direct helper checks for girly, womanly, manly vs narrow/wide
-        self.assertEqual(format_hip_description(3, include_ref=False), "average hips")
-        self.assertEqual(format_hip_description(3, include_ref=True), "average hips (ref: girly hips)")
-        self.assertEqual(format_hip_description(4, include_ref=False), "wide hips")
-        self.assertEqual(format_hip_description(4, include_ref=True), "wide hips (ref: womanly hips)")
+        self.assertEqual(format_hip_description(3, include_ref=False), "softly curved hips")
+        self.assertEqual(format_hip_description(3, include_ref=True), "softly curved hips (ref: girly hips)")
+        self.assertEqual(format_hip_description(4, include_ref=False), "curvy hips")
+        self.assertEqual(format_hip_description(4, include_ref=True), "curvy hips (ref: womanly hips)")
         self.assertEqual(format_hip_description("manly hips", include_ref=False), "straight hips")
         self.assertEqual(format_hip_description("manly hips", include_ref=True), "straight hips (ref: manly hips)")
 
@@ -214,10 +275,10 @@ class TestPromptBuilder(unittest.TestCase):
         )
         direct = build_direct_prompt(trap_char, _style("danbooru_tags")).lower()
         self.assertNotIn("girly hips", direct)
-        self.assertIn("average hips", direct)
+        self.assertIn("softly curved hips", direct)
 
         _, usr_msg = build_llm_messages(trap_char, DEFAULT_BASE_PROMPT, _style("natural_english"))
-        self.assertIn("average hips (ref: girly hips)", usr_msg)
+        self.assertIn("softly curved hips (ref: girly hips)", usr_msg)
         self.assertIn("do NOT include raw cm numbers, cup sizes, or the phrases 'girly hips', 'womanly hips', or 'manly hips'", usr_msg)
 
         summary = build_disambiguation_summary(trap_char)

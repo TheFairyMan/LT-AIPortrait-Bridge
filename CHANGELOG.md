@@ -5,6 +5,19 @@ All notable codebase updates to **LT-AIPortrait-Bridge** are documented here.
 
 ---
 
+## [v1.04] — 2026-12-28
+
+### Fixed / Improved
+- **Eye & skin covering resolution** (`app/prompt_builder.py`):
+  - Fixed `_find_eye_covering()` to look up `EYE_<eye_type>` (e.g., `EYE_HUMAN`, `EYE_DEMON_COMMON`, `EYE_FOX_MORPH`) before raw `<eye_type>`, guarded exact matches so `<eye type="HUMAN"/>` never resolves to `HUMAN` skin (fixing `"porcelain and light eyes"` / `"light eyes"`), and ignored unused elemental coverings (`SLIME_*`, `FIRE_*`, `STONE_*`, `RUBBER_*`, etc.) on `FLESH` bodies.
+  - Fixed `_find_skin_covering()` to respect `<torso type="..."/>`: characters with `torso="HUMAN"` (such as a mouse-girl with human torso skin and a pale-pink mouse tail) now resolve `HUMAN` skin (`porcelain skin`) instead of tail-only `innoxia_mouse_skin`, while non-human torsos (`WarWar_alraune_torso`, `GURETO_nomu_torso`, `DEMON_COMMON`) still prioritize their racial `*_SKIN` covering.
+- **Makeup `"COVERING_NONE"` filtering** (`app/lt_enums.py`): Fixed `humanize_colour()` to check for `"none"` / `"null"` *after* stripping prefixes (`COVERING_`, `SKIN_`, etc.) so `MAKEUP_LIPSTICK` with `c1="COVERING_NONE"` no longer emits `"none lipstick"`.
+- **Distinct hip wording for `girly` & `womanly`** (`app/lt_enums.py`): Updated `format_hip_description()` fallback labels to **`softly curved hips`** (`girly`) and **`curvy hips`** (`womanly`), preserving `straight hips` for `manly` and keeping all `wide`/`narrow` tiers untouched.
+- **Character Disambiguation Details panel** (`app/prompt_builder.py`): Added **`Core / Skin`** (subject tag, age/race, skin/slime/coat colour, and body material) and **`Personality / Vibe`** traits to `build_disambiguation_summary()`.
+- **Unit tests** (`tests/test_save_parser.py`, `tests/test_prompt_builder.py`, `tests/test_slime_and_race_prompts.py`): Removed obsolete `MINIMUM_AGE=18` offset assertion from `test_parse_game_date_and_character_age_before_and_after_birthday`, added coverage for `EYE_HUMAN` / `EYE_DEMON_COMMON`, `HUMAN` torso vs. tail `innoxia_mouse_skin`, `COVERING_NONE` makeup filtering, `Core / Skin` + `Personality / Vibe` UI summary, and updated hip wording assertions.
+
+---
+
 ## [v1.03] — 2026-12-28
 
 ### Added
