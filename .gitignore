@@ -22,8 +22,7 @@ config/settings.json
 # Large / personal save files (keep tiny sanitized test fixtures if desired)
 examples/AutoSave_*.xml
 examples/QuickSave_*.xml
-# Uncomment the line below if you prefer not to publish any example XMLs at all:
-# examples/
+examples/
 
 # OS & editor files
 .DS_Store
