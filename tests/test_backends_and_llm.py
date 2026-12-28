@@ -22,9 +22,12 @@ from app.image_backends import (
     fetch_a1111_schedulers,
 )
 from app.llm_client import (
+    REASONING_EFFORT_OPTIONS,
     build_kobold_payload,
     build_openai_chat_payload,
+    normalize_reasoning_effort,
     refine_prompt_with_llm,
+    test_llm_connection,
 )
 from app.models import A1111Config, LlmConfig, LoraEntry
 
@@ -49,13 +52,23 @@ class TestConfigAndModels(unittest.TestCase):
 
             self.assertFalse(llm_cfg.use_default_sampling)
             self.assertEqual(llm_cfg.provider, "koboldcpp")
+            self.assertEqual(llm_cfg.max_tokens, 1024)
+            self.assertEqual(llm_cfg.reasoning_effort, "default")
             self.assertAlmostEqual(llm_cfg.temperature, 0.7)
             self.assertEqual(a1111_cfg.sampler_name, "Euler a")
             self.assertEqual(a1111_cfg.scheduler, "Automatic")
 
     def test_dataclass_round_trip(self) -> None:
-        llm = LlmConfig(use_default_sampling=True, temperature=0.8, top_p=0.95, timeout_seconds=120)
+        llm = LlmConfig(
+            use_default_sampling=True,
+            reasoning_effort="high",
+            temperature=0.8,
+            top_p=0.95,
+            timeout_seconds=120,
+        )
         self.assertEqual(LlmConfig.from_dict(llm.to_dict()), llm)
+        self.assertEqual(LlmConfig().max_tokens, 1024)
+        self.assertEqual(LlmConfig().reasoning_effort, "default")
 
         a1111 = A1111Config(
             sampler_name="DPM++ 2M",
@@ -172,6 +185,95 @@ class TestLlmDefaultSamplingPayloads(unittest.TestCase):
         self.assertNotIn("temperature", kwargs["json"])
         self.assertNotIn("top_p", kwargs["json"])
 
+    def test_reasoning_effort_openai_and_openrouter_payloads(self) -> None:
+        self.assertEqual(normalize_reasoning_effort("Normal"), "medium")
+        self.assertEqual(
+            [label for label, _ in REASONING_EFFORT_OPTIONS],
+            ["Default", "Off", "Low", "Normal", "High", "Xhigh"],
+        )
+
+        # Generic OpenAI-compatible: omit on default/off; set reasoning_effort otherwise.
+        p_def = build_openai_chat_payload({"provider": "openai", "reasoning_effort": "default"}, "s", "u")
+        self.assertNotIn("reasoning_effort", p_def)
+        self.assertNotIn("reasoning", p_def)
+        p_off = build_openai_chat_payload({"provider": "openai", "reasoning_effort": "off"}, "s", "u")
+        self.assertNotIn("reasoning_effort", p_off)
+        for level in ("low", "medium", "high", "xhigh"):
+            p = build_openai_chat_payload({"provider": "openai", "reasoning_effort": level}, "s", "u")
+            self.assertEqual(p["reasoning_effort"], level)
+
+        # OpenRouter uses unified reasoning object.
+        pr_def = build_openai_chat_payload({"provider": "openrouter", "reasoning_effort": "default"}, "s", "u")
+        self.assertNotIn("reasoning", pr_def)
+        pr_off = build_openai_chat_payload({"provider": "openrouter", "reasoning_effort": "off"}, "s", "u")
+        self.assertEqual(pr_off["reasoning"], {"enabled": False})
+        for level in ("low", "medium", "high", "xhigh"):
+            pr = build_openai_chat_payload(
+                {"provider": "openai", "reasoning_effort": level},
+                "s",
+                "u",
+                provider_override="openrouter",
+            )
+            self.assertEqual(pr["reasoning"], {"effort": level})
+
+    @patch("app.llm_client.requests.get")
+    def test_connection_reports_max_context_and_fallback(self, mock_get: MagicMock) -> None:
+        # OpenAI-compatible with context_length reported on preferred model
+        models_resp = MagicMock()
+        models_resp.raise_for_status.return_value = None
+        models_resp.json.return_value = {
+            "data": [
+                {"id": "other-model", "context_length": 4096},
+                {"id": "target-model", "context_length": 32768},
+            ]
+        }
+        mock_get.return_value = models_resp
+        ok, msg = test_llm_connection(
+            {"provider": "openai", "openai_base_url": "http://127.0.0.1:1234/v1", "openai_model": "target-model"}
+        )
+        self.assertTrue(ok)
+        self.assertIn("32,768 tokens", msg)
+
+        # OpenAI-compatible without context metadata and failed Kobold probe -> fallback note
+        no_ctx_resp = MagicMock()
+        no_ctx_resp.raise_for_status.return_value = None
+        no_ctx_resp.json.return_value = {"data": [{"id": "m1"}]}
+        mock_get.side_effect = [no_ctx_resp, requests.ConnectionError("not kobold")]
+        ok, msg = test_llm_connection(
+            {"provider": "openai", "openai_base_url": "http://127.0.0.1:1234/v1"}
+        )
+        self.assertTrue(ok)
+        self.assertIn("not reported by endpoint", msg.lower())
+
+        # KoboldCpp with /api/extra/true_max_context_length
+        kb_model = MagicMock()
+        kb_model.raise_for_status.return_value = None
+        kb_model.json.return_value = {"result": "koboldcpp/test-model"}
+        kb_ctx = MagicMock()
+        kb_ctx.raise_for_status.return_value = None
+        kb_ctx.json.return_value = {"value": 16384}
+        mock_get.side_effect = [kb_model, kb_ctx]
+        ok, msg = test_llm_connection({"provider": "koboldcpp", "kobold_base_url": "http://127.0.0.1:5001"})
+        self.assertTrue(ok)
+        self.assertIn("16,384 tokens", msg)
+
+        # Gemini inputTokenLimit preferring selected model
+        gem_resp = MagicMock()
+        gem_resp.raise_for_status.return_value = None
+        gem_resp.json.return_value = {
+            "models": [
+                {"name": "models/gemini-2.5-flash", "inputTokenLimit": 1048576},
+                {"name": "models/other", "inputTokenLimit": 8192},
+            ]
+        }
+        mock_get.side_effect = None
+        mock_get.return_value = gem_resp
+        ok, msg = test_llm_connection(
+            {"provider": "gemini", "cloud": {"api_key": "k", "model": "gemini-2.5-flash"}}
+        )
+        self.assertTrue(ok)
+        self.assertIn("1,048,576 tokens", msg)
+
 
 class TestSettingsDialogUi(unittest.TestCase):
     @classmethod
@@ -188,19 +290,29 @@ class TestSettingsDialogUi(unittest.TestCase):
             store = ConfigStore(settings_path=Path(tmp) / "settings.json")
             dlg = SettingsDialog(store)
 
+            self.assertEqual(dlg.windowTitle(), "LT-AIPortrait-Bridge — Settings")
             self.assertEqual(
                 dlg.llm_use_default_sampling_chk.text(),
                 "Use Backend / Model Default Sampling Settings",
             )
+            self.assertEqual(dlg.llm_max_tokens_spin.value(), 1024)
+            self.assertEqual(dlg.llm_reasoning_combo.count(), 6)
+            self.assertEqual(
+                [dlg.llm_reasoning_combo.itemText(i) for i in range(6)],
+                ["Default", "Off", "Low", "Normal", "High", "Xhigh"],
+            )
+            self.assertEqual(dlg.llm_reasoning_info_label.text(), "ⓘ")
+            self.assertIn("max tokens", dlg.llm_reasoning_info_label.toolTip().lower())
             self.assertTrue(dlg.a_scheduler_combo.isEditable())
             self.assertEqual(dlg.a_scheduler_combo.currentText(), "Automatic")
 
-            # Toggle ON: temperature & top_p disabled, timeout STILL editable.
+            # Toggle ON: temperature & top_p disabled, timeout/max_tokens/reasoning STILL editable.
             dlg.llm_use_default_sampling_chk.setChecked(True)
             self.assertFalse(dlg.llm_temp_spin.isEnabled())
             self.assertFalse(dlg.llm_top_p_spin.isEnabled())
             self.assertTrue(dlg.llm_timeout_spin.isEnabled())
             self.assertTrue(dlg.llm_max_tokens_spin.isEnabled())
+            self.assertTrue(dlg.llm_reasoning_combo.isEnabled())
             self.assertIn("defaults active", dlg.llm_sampling_hint.text().lower())
 
             # Default LoRA weight is 1.0
@@ -217,6 +329,7 @@ class TestSettingsDialogUi(unittest.TestCase):
             self.assertEqual(dlg.base_prompt_edit.toPlainText(), "Custom draft for default")
 
             dlg.llm_timeout_spin.setValue(125)
+            dlg.llm_reasoning_combo.setCurrentIndex(dlg.llm_reasoning_combo.findData("xhigh"))
             dlg.a_sampler_combo.setCurrentText("DPM++ 2M")
             dlg.a_scheduler_combo.setCurrentText("Karras")
             dlg._on_save()
@@ -224,13 +337,15 @@ class TestSettingsDialogUi(unittest.TestCase):
             reloaded = ConfigStore(settings_path=Path(tmp) / "settings.json")
             self.assertTrue(reloaded.get_llm_config().use_default_sampling)
             self.assertEqual(reloaded.get_llm_config().timeout_seconds, 125)
+            self.assertEqual(reloaded.get_llm_config().reasoning_effort, "xhigh")
             self.assertEqual(reloaded.get_a1111_config().sampler_name, "DPM++ 2M")
             self.assertEqual(reloaded.get_a1111_config().scheduler, "Karras")
 
-            # Toggle OFF: temperature & top_p re-enabled.
+            # Toggle OFF: temperature & top_p re-enabled; saved reasoning restored.
             dlg2 = SettingsDialog(reloaded)
             self.assertTrue(dlg2.llm_use_default_sampling_chk.isChecked())
             self.assertFalse(dlg2.llm_temp_spin.isEnabled())
+            self.assertEqual(dlg2.llm_reasoning_combo.currentData(), "xhigh")
             dlg2.llm_use_default_sampling_chk.setChecked(False)
             self.assertTrue(dlg2.llm_temp_spin.isEnabled())
             self.assertTrue(dlg2.llm_top_p_spin.isEnabled())

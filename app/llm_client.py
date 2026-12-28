@@ -16,10 +16,78 @@ External/cloud backends (IMPLEMENTED FROM API DOCS — NOT LIVE END-TO-END TESTE
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
 
 from app.models import LlmConfig
+
+# Canonical reasoning effort levels stored in config (UI label 'Normal' maps to 'medium').
+REASONING_EFFORT_OPTIONS: List[Tuple[str, str]] = [
+    ("Default", "default"),
+    ("Off", "off"),
+    ("Low", "low"),
+    ("Normal", "medium"),
+    ("High", "high"),
+    ("Xhigh", "xhigh"),
+]
+
+_REASONING_ALIASES: Dict[str, str] = {
+    "": "default",
+    "default": "default",
+    "off": "off",
+    "none": "off",
+    "disabled": "off",
+    "low": "low",
+    "normal": "medium",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+}
+
+
+def normalize_reasoning_effort(raw: str | None) -> str:
+    """Normalize UI/config reasoning effort values to canonical keys."""
+    key = (raw or "default").strip().lower()
+    return _REASONING_ALIASES.get(key, "default")
+
+
+def _extract_context_length(obj: Any) -> Optional[int]:
+    """Best-effort extraction of max context length (tokens) from model/server metadata."""
+    if not isinstance(obj, dict):
+        return None
+    keys = (
+        "context_length",
+        "max_context_length",
+        "max_model_len",
+        "context_window",
+        "n_ctx",
+        "n_ctx_train",
+        "inputTokenLimit",
+        "input_token_limit",
+        "max_position_embeddings",
+        "value",
+    )
+    for k in keys:
+        val = obj.get(k)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    top_provider = obj.get("top_provider")
+    if isinstance(top_provider, dict):
+        nested = _extract_context_length(top_provider)
+        if nested:
+            return nested
+    meta = obj.get("meta")
+    if isinstance(meta, dict):
+        nested = _extract_context_length(meta)
+        if nested:
+            return nested
+    return None
+
+
+def _format_context_suffix(ctx_tokens: Optional[int]) -> str:
+    if ctx_tokens is not None and ctx_tokens > 0:
+        return f" | Max context: {ctx_tokens:,} tokens"
+    return " | Max context: not reported by endpoint"
 
 # Preset endpoints for OpenAI-compatible external providers (untested live).
 OPENAI_COMPAT_PRESET_URLS: Dict[str, str] = {
@@ -65,13 +133,16 @@ def build_openai_chat_payload(
     system_prompt: str,
     user_prompt: str,
     model_override: str = "",
+    provider_override: str = "",
 ) -> Dict[str, Any]:
     """Build an OpenAI-compatible /chat/completions JSON payload.
 
     When ``use_default_sampling`` is True, ``temperature`` and ``top_p`` are
     omitted so the server or model's default sampling parameters apply.
+    ``reasoning_effort`` is always respected independently of default sampling.
     """
     cfg = _coerce_llm_cfg(llm_cfg)
+    provider = (provider_override or cfg.provider).strip().lower()
     model = (model_override or cfg.openai_model).strip() or "local-model"
     payload: Dict[str, Any] = {
         "model": model,
@@ -84,6 +155,15 @@ def build_openai_chat_payload(
     if not cfg.use_default_sampling:
         payload["temperature"] = cfg.temperature
         payload["top_p"] = cfg.top_p
+
+    effort = normalize_reasoning_effort(cfg.reasoning_effort)
+    if effort != "default":
+        if provider == "openrouter":
+            payload["reasoning"] = {"enabled": False} if effort == "off" else {"effort": effort}
+        elif effort in {"low", "medium", "high", "xhigh"}:
+            payload["reasoning_effort"] = effort
+        # For generic OpenAI-compatible / strict cloud endpoints, 'off' omits the field
+        # so models that reject unsupported values don't return HTTP 400.
     return payload
 
 
@@ -128,6 +208,13 @@ def build_anthropic_payload(
     if not cfg.use_default_sampling:
         payload["temperature"] = cfg.temperature
         payload["top_p"] = cfg.top_p
+
+    effort = normalize_reasoning_effort(cfg.reasoning_effort)
+    if effort == "off":
+        payload["thinking"] = {"type": "disabled"}
+    elif effort in {"low", "medium", "high", "xhigh"}:
+        # Anthropic Messages API supports low/medium/high effort; map xhigh safely to high.
+        payload["output_config"] = {"effort": "high" if effort == "xhigh" else effort}
     return payload
 
 
@@ -142,6 +229,13 @@ def build_gemini_payload(
     if not cfg.use_default_sampling:
         gen_cfg["temperature"] = cfg.temperature
         gen_cfg["topP"] = cfg.top_p
+
+    effort = normalize_reasoning_effort(cfg.reasoning_effort)
+    if effort == "off":
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    elif effort in {"low", "medium", "high", "xhigh"}:
+        # Gemini thinkingLevel supports LOW / MEDIUM / HIGH; map xhigh safely to HIGH.
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "HIGH" if effort == "xhigh" else effort.upper()}
     return {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -178,15 +272,59 @@ def build_aihorde_text_payload(
 # Local & OpenAI-Compatible Helpers
 # ---------------------------------------------------------------------------
 
-def list_openai_models(base_url: str, api_key: str = "", timeout: int = 15) -> List[str]:
-    """Query GET /models from an OpenAI-compatible server."""
+def fetch_openai_models_info(
+    base_url: str,
+    api_key: str = "",
+    timeout: int = 15,
+    preferred_model: str = "",
+) -> Tuple[List[str], Optional[int]]:
+    """Query GET /models and return (model_ids, max_context_tokens_if_reported)."""
     url = f"{_clean_base_url(base_url)}/models"
     resp = requests.get(url, headers=_openai_headers(api_key), timeout=timeout)
     resp.raise_for_status()
     payload = resp.json()
     items = payload.get("data", []) if isinstance(payload, dict) else []
-    models = [str(m.get("id", "")).strip() for m in items if isinstance(m, dict)]
-    return [m for m in models if m]
+    models: List[str] = []
+    preferred_ctx: Optional[int] = None
+    first_ctx: Optional[int] = None
+    pref = preferred_model.strip().lower()
+
+    for m in items:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id", "")).strip()
+        if mid:
+            models.append(mid)
+        ctx = _extract_context_length(m)
+        if ctx is not None:
+            if first_ctx is None:
+                first_ctx = ctx
+            if pref and mid.lower() == pref:
+                preferred_ctx = ctx
+
+    if preferred_ctx is None and isinstance(payload, dict):
+        fallback_top = _extract_context_length(payload)
+        if fallback_top is not None and first_ctx is None:
+            first_ctx = fallback_top
+
+    return models, (preferred_ctx if preferred_ctx is not None else first_ctx)
+
+
+def list_openai_models(base_url: str, api_key: str = "", timeout: int = 15) -> List[str]:
+    """Query GET /models from an OpenAI-compatible server."""
+    models, _ = fetch_openai_models_info(base_url, api_key=api_key, timeout=timeout)
+    return models
+
+
+def _probe_kobold_max_context(base: str, timeout: int) -> Optional[int]:
+    """Query KoboldCpp's /api/extra/true_max_context_length when available."""
+    try:
+        resp = requests.get(f"{base}/api/extra/true_max_context_length", timeout=min(timeout, 5))
+        resp.raise_for_status()
+        data = resp.json()
+        return _extract_context_length(data)
+    except (requests.RequestException, ValueError):
+        return None
 
 
 def _test_kobold_connection(cfg: LlmConfig, timeout: int) -> Tuple[bool, str]:
@@ -197,18 +335,28 @@ def _test_kobold_connection(cfg: LlmConfig, timeout: int) -> Tuple[bool, str]:
     resp.raise_for_status()
     data = resp.json()
     model_name = data.get("result", "connected") if isinstance(data, dict) else "connected"
-    return True, f"Connected to KoboldCpp (model: {model_name})."
+    max_ctx = _probe_kobold_max_context(base, timeout)
+    return True, f"Connected to KoboldCpp (model: {model_name}).{_format_context_suffix(max_ctx)}"
 
 
 def _test_openai_connection(cfg: LlmConfig, timeout: int) -> Tuple[bool, str]:
     base = _clean_base_url(cfg.openai_base_url)
     if not base:
         return False, "OpenAI-compatible base URL is empty."
-    models = list_openai_models(base, api_key=cfg.openai_api_key, timeout=timeout)
+    models, max_ctx = fetch_openai_models_info(
+        base,
+        api_key=cfg.openai_api_key,
+        timeout=timeout,
+        preferred_model=cfg.openai_model,
+    )
+    # Fallback probe if server is KoboldCpp exposing OpenAI-compatible /v1 on same host.
+    if max_ctx is None and base.lower().endswith("/v1"):
+        root_base = base[:-3]
+        max_ctx = _probe_kobold_max_context(root_base, timeout)
     if models:
         preview = ", ".join(models[:4])
-        return True, f"Connected ({len(models)} model(s): {preview})."
-    return True, "Connected to OpenAI-compatible endpoint (no models returned)."
+        return True, f"Connected ({len(models)} model(s): {preview}).{_format_context_suffix(max_ctx)}"
+    return True, f"Connected to OpenAI-compatible endpoint (no models returned).{_format_context_suffix(max_ctx)}"
 
 
 def _resolve_cloud_openai_target(cfg: LlmConfig) -> Tuple[str, str, str]:
@@ -227,8 +375,16 @@ def _test_cloud_openai(cfg: LlmConfig, timeout: int) -> Tuple[bool, str]:
     if not api_key:
         return False, f"API key is empty for {cfg.provider}."
     try:
-        models = list_openai_models(base, api_key=api_key, timeout=timeout)
-        return True, f"Connected to {cfg.provider} ({len(models)} model(s); active: {model})."
+        models, max_ctx = fetch_openai_models_info(
+            base,
+            api_key=api_key,
+            timeout=timeout,
+            preferred_model=model,
+        )
+        return True, (
+            f"Connected to {cfg.provider} ({len(models)} model(s); active: {model})."
+            f"{_format_context_suffix(max_ctx)}"
+        )
     except requests.RequestException as exc:
         return False, f"{cfg.provider} test failed (note: some endpoints restrict GET /models): {exc}"
 
@@ -238,20 +394,38 @@ def _test_anthropic(cfg: LlmConfig, _timeout: int) -> Tuple[bool, str]:
     api_key = str(cloud.get("api_key", "")).strip()
     if not api_key:
         return False, "Anthropic API key is empty."
-    return True, "Anthropic API key configured (implemented from API docs; live call occurs on generation)."
+    return (
+        True,
+        "Anthropic API key configured (implemented from API docs; live call occurs on generation)."
+        " | Max context: not reported by endpoint",
+    )
 
 
 def _test_gemini(cfg: LlmConfig, timeout: int) -> Tuple[bool, str]:
     cloud = _cloud_cfg(cfg)
     api_key = str(cloud.get("api_key", "")).strip()
     base = _clean_base_url(str(cloud.get("base_url", "")) or "https://generativelanguage.googleapis.com/v1beta")
+    pref_model = str(cloud.get("model", "")).strip().lower()
     if not api_key:
         return False, "Gemini API key is empty."
     resp = requests.get(f"{base}/models", params={"key": api_key}, timeout=timeout)
     resp.raise_for_status()
     data = resp.json()
-    count = len(data.get("models", [])) if isinstance(data, dict) else 0
-    return True, f"Connected to Google Gemini ({count} model(s) visible)."
+    models = data.get("models", []) if isinstance(data, dict) else []
+    max_ctx: Optional[int] = None
+    first_ctx: Optional[int] = None
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        ctx = _extract_context_length(m)
+        if ctx is not None:
+            if first_ctx is None:
+                first_ctx = ctx
+            name = str(m.get("name", "")).lower()
+            if pref_model and (name.endswith(f"/{pref_model}") or name == pref_model):
+                max_ctx = ctx
+    resolved_ctx = max_ctx if max_ctx is not None else first_ctx
+    return True, f"Connected to Google Gemini ({len(models)} model(s) visible).{_format_context_suffix(resolved_ctx)}"
 
 
 def _test_aihorde_text(cfg: LlmConfig, timeout: int) -> Tuple[bool, str]:
@@ -263,7 +437,11 @@ def _test_aihorde_text(cfg: LlmConfig, timeout: int) -> Tuple[bool, str]:
     data = resp.json()
     count = len(data) if isinstance(data, list) else 0
     key_kind = "anonymous" if api_key == "0000000000" else "registered"
-    return True, f"Connected to AI Horde text ({count} active model(s), {key_kind} key)."
+    return (
+        True,
+        f"Connected to AI Horde text ({count} active model(s), {key_kind} key)."
+        " | Max context: not reported by endpoint",
+    )
 
 
 def _refine_kobold(cfg: LlmConfig, system_prompt: str, user_prompt: str) -> str:
@@ -308,7 +486,13 @@ def _refine_cloud_openai(cfg: LlmConfig, system_prompt: str, user_prompt: str) -
         raise ValueError(f"Base URL is not configured for {cfg.provider}.")
     if not api_key:
         raise ValueError(f"API key is not configured for {cfg.provider}.")
-    payload = build_openai_chat_payload(cfg, system_prompt, user_prompt, model_override=model)
+    payload = build_openai_chat_payload(
+        cfg,
+        system_prompt,
+        user_prompt,
+        model_override=model,
+        provider_override=cfg.provider,
+    )
     resp = requests.post(
         f"{base}/chat/completions",
         headers=_openai_headers(api_key),

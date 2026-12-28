@@ -1,4 +1,4 @@
-"""Direct (no-LLM) and LLM-assisted prompt builders for AIPortrait-Bridge.
+"""Direct (no-LLM) and LLM-assisted prompt builders for LT-AIPortrait-Bridge.
 
 Enforces strict priority ordering:
 1. Core identity (subject tag, gender/femininity, trap/otoko no ko, age, species, skin/coat)

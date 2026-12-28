@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo === AIPortrait-Bridge Launcher ===
+echo === LT-AIPortrait-Bridge Launcher ===
 
 where python >nul 2>nul
 if errorlevel 1 (
@@ -31,11 +31,18 @@ if errorlevel 1 (
     )
 )
 
-echo [INFO] Starting AIPortrait-Bridge...
-python main.py
+echo [INFO] Launching LT-AIPortrait-Bridge detached from this terminal...
+where pythonw >nul 2>nul
 if errorlevel 1 (
-    echo [ERROR] AIPortrait-Bridge exited with an error code (%errorlevel%).
-    pause
-    exit /b %errorlevel%
+    start "" python main.py
+) else (
+    start "" pythonw main.py
 )
+
+echo.
+echo [OK] LT-AIPortrait-Bridge has been started.
+echo      You can safely close this terminal window and continue using the program.
+echo      (If the app fails to start or crashes, use run_debug.bat to view error logs.)
+echo.
+timeout /t 4 >nul
 endlocal

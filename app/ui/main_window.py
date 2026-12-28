@@ -1,4 +1,4 @@
-"""Main PySide6 desktop window for AIPortrait-Bridge."""
+"""Main PySide6 desktop window for LT-AIPortrait-Bridge."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -54,7 +54,7 @@ class MainWindow(QMainWindow):
     def __init__(self, config: ConfigStore) -> None:
         super().__init__()
         self.config = config
-        self.setWindowTitle("AIPortrait-Bridge — Lilith's Throne Portrait Generator")
+        self.setWindowTitle("LT-AIPortrait-Bridge — Lilith's Throne Portrait Generator")
         self.resize(1380, 860)
 
         self._save_files: List[SaveFileInfo] = []

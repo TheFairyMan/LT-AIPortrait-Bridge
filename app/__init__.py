@@ -1,2 +1,2 @@
-"""AIPortrait-Bridge application package."""
-__version__ = "0.1.0"
+"""LT-AIPortrait-Bridge application package."""
+__version__ = "1.0.2"

@@ -1,4 +1,4 @@
-"""Entry point for AIPortrait-Bridge standalone PySide6 desktop app."""
+"""Entry point for LT-AIPortrait-Bridge standalone PySide6 desktop app."""
 from __future__ import annotations
 
 import sys
@@ -18,7 +18,7 @@ from app.ui.styles import APP_STYLESHEET
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("AIPortrait-Bridge")
+    app.setApplicationName("LT-AIPortrait-Bridge")
     app.setStyleSheet(APP_STYLESHEET)
 
     config = ConfigStore()

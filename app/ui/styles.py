@@ -1,4 +1,4 @@
-"""Clean modern dark stylesheet for AIPortrait-Bridge."""
+"""Clean modern dark stylesheet for LT-AIPortrait-Bridge."""
 
 APP_STYLESHEET = """
 QWidget {

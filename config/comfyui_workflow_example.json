@@ -58,7 +58,7 @@
   "9": {
     "class_type": "SaveImage",
     "inputs": {
-      "filename_prefix": "AIPortraitBridge",
+      "filename_prefix": "LT-AIPortrait-Bridge",
       "images": ["8", 0]
     }
   }

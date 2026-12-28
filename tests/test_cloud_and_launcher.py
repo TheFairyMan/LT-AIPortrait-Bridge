@@ -58,6 +58,34 @@ class TestCloudBackendsAndPayloads(unittest.TestCase):
         self.assertEqual(build_gemini_payload(cfg_custom, "s", "u")["generationConfig"]["topP"], 0.9)
         self.assertEqual(build_aihorde_text_payload(cfg_custom, "s", "u")["params"]["temperature"], 0.4)
 
+    def test_anthropic_and_gemini_reasoning_mapping(self) -> None:
+        base = {"cloud": {"model": "m1"}, "max_tokens": 1024}
+
+        # Default omits reasoning/thinking
+        a_def = build_anthropic_payload(dict(base, reasoning_effort="default"), "s", "u")
+        self.assertNotIn("thinking", a_def)
+        self.assertNotIn("output_config", a_def)
+        g_def = build_gemini_payload(dict(base, reasoning_effort="default"), "s", "u")
+        self.assertNotIn("thinkingConfig", g_def["generationConfig"])
+
+        # Off disables thinking
+        a_off = build_anthropic_payload(dict(base, reasoning_effort="off"), "s", "u")
+        self.assertEqual(a_off["thinking"], {"type": "disabled"})
+        g_off = build_gemini_payload(dict(base, reasoning_effort="off"), "s", "u")
+        self.assertEqual(g_off["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
+
+        # Low / Normal(medium) / High / Xhigh(mapped safely to high/HIGH)
+        for level, expected_a, expected_g in (
+            ("low", "low", "LOW"),
+            ("medium", "medium", "MEDIUM"),
+            ("high", "high", "HIGH"),
+            ("xhigh", "high", "HIGH"),
+        ):
+            a_p = build_anthropic_payload(dict(base, reasoning_effort=level), "s", "u")
+            self.assertEqual(a_p["output_config"], {"effort": expected_a})
+            g_p = build_gemini_payload(dict(base, reasoning_effort=level), "s", "u")
+            self.assertEqual(g_p["generationConfig"]["thinkingConfig"], {"thinkingLevel": expected_g})
+
     def test_cloud_image_payload_builders(self) -> None:
         hp = build_aihorde_image_payload({"width": 512, "height": 768, "model": "SDXL", "nsfw": True}, "1girl", "lowres")
         self.assertIn("### lowres", hp["prompt"])
@@ -95,6 +123,29 @@ class TestCustomStylePrefillAndLauncher(unittest.TestCase):
         text = bat.read_text(encoding="utf-8")
         self.assertIn("requirements.txt", text)
         self.assertIn("main.py", text)
+        self.assertIn("LT-AIPortrait-Bridge", text)
+        self.assertIn("pythonw main.py", text)
+        self.assertNotIn("start \"\" /b python main.py", text)
+        self.assertIn("safely close this terminal window", text.lower())
+
+        dbg = ROOT / "run_debug.bat"
+        self.assertTrue(dbg.exists())
+        dbg_text = dbg.read_text(encoding="utf-8")
+        self.assertIn("python -u main.py", dbg_text)
+        self.assertIn("logs", dbg_text.lower())
+        self.assertIn("pause", dbg_text.lower())
+
+    def test_main_window_title_rebranded(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from app.ui.main_window import MainWindow
+
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(settings_path=Path(tmp) / "settings.json")
+            win = MainWindow(store)
+            self.assertIn("LT-AIPortrait-Bridge", win.windowTitle())
+            win.close()
 
     def test_add_custom_style_prefills_default_instruction_and_disclaimer(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

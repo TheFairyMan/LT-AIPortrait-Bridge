@@ -1,1 +1,1 @@
-"""PySide6 UI package for AIPortrait-Bridge."""
+"""PySide6 UI package for LT-AIPortrait-Bridge."""

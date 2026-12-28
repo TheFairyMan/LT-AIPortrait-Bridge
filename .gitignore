@@ -19,9 +19,7 @@ dist/
 # User-specific configuration (contains local game/save paths, model names, and API keys)
 config/settings.json
 
-# Large / personal save files (keep tiny sanitized test fixtures if desired)
-examples/AutoSave_*.xml
-examples/QuickSave_*.xml
+# Example NPCs and saves used, since they techinically contain Innoxia's code, they are not included
 examples/
 
 # OS & editor files
@@ -32,3 +30,4 @@ desktop.ini
 .idea/
 *.log
 *.tmp
+logs/

@@ -54,7 +54,9 @@ from app.image_backends import (
 from app.llm_client import (
     OPENAI_COMPAT_DEFAULT_MODELS,
     OPENAI_COMPAT_PRESET_URLS,
+    REASONING_EFFORT_OPTIONS,
     list_openai_models,
+    normalize_reasoning_effort,
     test_llm_connection,
 )
 from app.models import BasePromptPreset, LoraEntry, RacePromptEntry, StylePreset
@@ -65,7 +67,7 @@ class SettingsDialog(QDialog):
 
     def __init__(self, config: ConfigStore, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("AIPortrait-Bridge — Settings")
+        self.setWindowTitle("LT-AIPortrait-Bridge — Settings")
         self.setSizeGripEnabled(True)
         self.setMinimumSize(640, 440)
         target_w, target_h = 840, 680
@@ -636,17 +638,53 @@ class SettingsDialog(QDialog):
 
         self.llm_max_tokens_spin = QSpinBox()
         self.llm_max_tokens_spin.setRange(32, 4096)
-        self.llm_max_tokens_spin.setValue(int(llm_cfg.get("max_tokens", 350)))
+        self.llm_max_tokens_spin.setValue(int(llm_cfg.get("max_tokens", 1024)))
+
+        self.llm_reasoning_combo = QComboBox()
+        for label, key in REASONING_EFFORT_OPTIONS:
+            self.llm_reasoning_combo.addItem(label, key)
+        saved_reasoning = normalize_reasoning_effort(llm_cfg.get("reasoning_effort", "default"))
+        r_idx = self.llm_reasoning_combo.findData(saved_reasoning)
+        self.llm_reasoning_combo.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+
+        reasoning_tooltip = (
+            "Reasoning / thinking effort sent to providers that support it:\n"
+            "• Default: Omit reasoning parameters and use the backend/model's default.\n"
+            "• Off: Disable reasoning where supported (omitted on generic OpenAI-compatible\n"
+            "  endpoints so models that reject unknown fields won't error).\n"
+            "• Low: Light reasoning ('low').\n"
+            "• Normal: Balanced reasoning ('medium').\n"
+            "• High: Deeper reasoning ('high').\n"
+            "• Xhigh: Maximum reasoning ('xhigh' on OpenAI/OpenRouter; mapped to 'high' on\n"
+            "  Anthropic/Gemini where xhigh is unavailable).\n\n"
+            "Note: Reasoning/thinking tokens count toward Max Tokens. Higher levels can\n"
+            "consume most of the token budget and truncate or empty the final prompt if\n"
+            "Max Tokens is too low (1024+ is recommended for reasoning models)."
+        )
+        self.llm_reasoning_info_label = QLabel("ⓘ")
+        self.llm_reasoning_info_label.setToolTip(reasoning_tooltip)
+        self.llm_reasoning_info_label.setCursor(Qt.CursorShape.WhatsThisCursor)
+        self.llm_reasoning_info_label.setStyleSheet(
+            "font-size: 13px; font-weight: bold; padding: 0 4px; color: #8ab4f8;"
+        )
+        self.llm_reasoning_info_label.setAccessibleName("Reasoning effort information")
+        self.llm_reasoning_combo.setToolTip(reasoning_tooltip)
+
+        reasoning_row = QHBoxLayout()
+        reasoning_row.setContentsMargins(0, 0, 0, 0)
+        reasoning_row.addWidget(self.llm_reasoning_combo, stretch=1)
+        reasoning_row.addWidget(self.llm_reasoning_info_label)
 
         self.llm_timeout_spin = QSpinBox()
         self.llm_timeout_spin.setRange(5, 300)
-        self.llm_timeout_spin.setValue(int(llm_cfg.get("timeout_seconds", 60)))
+        self.llm_timeout_spin.setValue(int(llm_cfg.get("timeout_seconds", 300)))
 
         pmf.addRow("", self.llm_use_default_sampling_chk)
         pmf.addRow("", self.llm_sampling_hint)
         pmf.addRow("Temperature:", self.llm_temp_spin)
         pmf.addRow("Top-P:", self.llm_top_p_spin)
         pmf.addRow("Max Tokens:", self.llm_max_tokens_spin)
+        pmf.addRow("Reasoning:", reasoning_row)
         pmf.addRow("Timeout (s):", self.llm_timeout_spin)
         layout.addWidget(param_group)
 
@@ -668,8 +706,9 @@ class SettingsDialog(QDialog):
     def _update_llm_sampling_state(self, use_defaults: bool) -> None:
         self.llm_temp_spin.setEnabled(not use_defaults)
         self.llm_top_p_spin.setEnabled(not use_defaults)
-        # Keep Max Tokens and Timeout (s) editable regardless of toggle state.
+        # Keep Max Tokens, Reasoning, and Timeout (s) editable regardless of toggle state.
         self.llm_max_tokens_spin.setEnabled(True)
+        self.llm_reasoning_combo.setEnabled(True)
         self.llm_timeout_spin.setEnabled(True)
         if use_defaults:
             self.llm_sampling_hint.setText(
@@ -700,6 +739,7 @@ class SettingsDialog(QDialog):
             "temperature": float(self.llm_temp_spin.value()),
             "top_p": float(self.llm_top_p_spin.value()),
             "max_tokens": int(self.llm_max_tokens_spin.value()),
+            "reasoning_effort": str(self.llm_reasoning_combo.currentData() or "default"),
             "timeout_seconds": int(self.llm_timeout_spin.value()),
         }
 

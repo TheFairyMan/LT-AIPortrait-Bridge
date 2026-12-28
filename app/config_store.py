@@ -169,8 +169,9 @@ def get_default_settings() -> Dict[str, Any]:
                 "horde_base_url": "https://aihorde.net",
             },
             "use_default_sampling": False,
+            "reasoning_effort": "default",
             "temperature": 0.4,
-            "max_tokens": 350,
+            "max_tokens": 1024,
             "top_p": 0.9,
             "timeout_seconds": 60,
         },
@@ -276,7 +277,7 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
 
 
 class ConfigStore:
-    """Loads, validates, and saves AIPortrait-Bridge JSON settings."""
+    """Loads, validates, and saves LT-AIPortrait-Bridge JSON settings."""
 
     def __init__(self, settings_path: Path | None = None) -> None:
         self.settings_path = Path(settings_path) if settings_path else USER_SETTINGS_PATH

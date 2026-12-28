@@ -1,4 +1,4 @@
-"""Data models used across AIPortrait-Bridge."""
+"""Data models used across LT-AIPortrait-Bridge."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -336,8 +336,9 @@ class LlmConfig:
     kobold_base_url: str = "http://127.0.0.1:5001"
     cloud: Dict[str, Any] = field(default_factory=dict)
     use_default_sampling: bool = False
+    reasoning_effort: str = "default"  # default, off, low, medium, high, xhigh
     temperature: float = 0.4
-    max_tokens: int = 350
+    max_tokens: int = 1024
     top_p: float = 0.9
     timeout_seconds: int = 60
 
@@ -351,6 +352,7 @@ class LlmConfig:
             "kobold_base_url": self.kobold_base_url,
             "cloud": dict(self.cloud),
             "use_default_sampling": self.use_default_sampling,
+            "reasoning_effort": self.reasoning_effort,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "top_p": self.top_p,
@@ -369,8 +371,9 @@ class LlmConfig:
             kobold_base_url=str(data.get("kobold_base_url", "http://127.0.0.1:5001")),
             cloud=dict(raw_cloud) if isinstance(raw_cloud, dict) else {},
             use_default_sampling=bool(data.get("use_default_sampling", False)),
+            reasoning_effort=str(data.get("reasoning_effort", "default") or "default").strip().lower(),
             temperature=float(data.get("temperature", 0.4)),
-            max_tokens=int(data.get("max_tokens", 350)),
+            max_tokens=int(data.get("max_tokens", 1024)),
             top_p=float(data.get("top_p", 0.9)),
             timeout_seconds=int(data.get("timeout_seconds", 60)),
         )
