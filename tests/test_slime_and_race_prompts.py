@@ -131,13 +131,37 @@ class TestSlimeGenderRaceAndWeapons(unittest.TestCase):
 
     def test_modded_subspecies_and_body_part_formatting(self) -> None:
         from app.lt_enums import format_subspecies
+        from app.models import BodyCovering, CharacterRecord
 
         self.assertEqual(format_subspecies("WarWar_alraune_subspecies_alraune"), "alraune")
+        self.assertEqual(format_subspecies("GURETO_nomu_subspecies_nomu"), "nomu")
         self.assertEqual(format_subspecies("dsg_bear_subspecies_bear"), "bear")
         self.assertEqual(format_subspecies("innoxia_wolf_subspecies_arctic"), "arctic wolf")
         self.assertEqual(format_subspecies("innoxia_raptor_subspecies_falcon"), "falcon raptor")
         self.assertEqual(format_subspecies("WarWar_alraune_ear"), "alraune")
         self.assertEqual(format_subspecies("dsg_dragon_tail"), "dragon")
+
+        # Modded racial *_SKIN covering (e.g. WarWar alraune green skin) beats leftover HUMAN skin
+        alraune = CharacterRecord(
+            char_id="120,Alraune",
+            source_tag="NPC",
+            subspecies="WarWar_alraune_subspecies_alraune",
+            torso_type="HUMAN",
+            eye_type="WarWar_alraune_eye",
+            hair_type="WarWar_alraune_hair",
+            hair_length_cm=25,
+            coverings={
+                "HUMAN": BodyCovering(covering_type="HUMAN", c1="SKIN_LIGHT"),
+                "WARWAR_ALRAUNE_SKIN": BodyCovering(covering_type="WARWAR_ALRAUNE_SKIN", c1="COVERING_GREEN"),
+                "WARWAR_ALRAUNE_HAIR": BodyCovering(covering_type="WARWAR_ALRAUNE_HAIR", c1="COVERING_GREEN_DARK"),
+                "WARWAR_ALRAUNE_EYE": BodyCovering(covering_type="WARWAR_ALRAUNE_EYE", c1="EYE_AMBER", modifier="EYE", pattern="EYE_IRISES"),
+            },
+        )
+        prompt = build_direct_prompt(alraune, _style("danbooru_tags")).lower()
+        self.assertIn("green skin", prompt)
+        self.assertNotIn("light skin", prompt)
+        self.assertIn("dark green", prompt)
+        self.assertIn("amber eyes", prompt)
 
     def test_race_prompts_tab_and_weapon_checkbox_ui(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

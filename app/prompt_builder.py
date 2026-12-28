@@ -246,14 +246,35 @@ def find_matching_race_prompts(
 
 
 def _find_skin_covering(char: CharacterRecord) -> BodyCovering | None:
+    """Resolve active skin covering, preferring race/mod-specific *_SKIN over leftover HUMAN."""
     torso_key = (char.torso_type or "").strip().upper()
     if torso_key in char.coverings and "SKIN" in torso_key:
         return char.coverings[torso_key]
+
+    # Match modded/racial skins like WARWAR_ALRAUNE_SKIN or GURETO_NOMU_SKIN before leftover HUMAN.
+    sub_key = (char.subspecies or "").strip().upper()
+    sub_match = re.match(r"^([A-Z0-9]+)_([A-Z0-9]+)_SUBSPECIES_", sub_key)
+    if sub_match:
+        author, race = sub_match.group(1), sub_match.group(2)
+        for key, cov in char.coverings.items():
+            if key.startswith(f"{author}_{race}_") and key.endswith("_SKIN") and not key.startswith("SLIME_"):
+                return cov
+        for key, cov in char.coverings.items():
+            if f"_{race}_" in key and key.endswith("_SKIN") and not key.startswith("SLIME_"):
+                return cov
+
+    # Also match torso author/race prefix (e.g. GURETO_NOMU_TORSO -> GURETO_NOMU_SKIN)
+    if torso_key and torso_key not in {"HUMAN", "NONE"}:
+        torso_base = re.sub(r"_TORSO.*$", "", torso_key)
+        for candidate in (f"{torso_base}_SKIN",):
+            if candidate in char.coverings:
+                return char.coverings[candidate]
+
     for key in ("HUMAN", "DEMON_SKIN", "SKIN"):
         if key in char.coverings:
             return char.coverings[key]
     for key, cov in char.coverings.items():
-        if key.endswith("_SKIN") or "_SKIN_" in key:
+        if (key.endswith("_SKIN") or "_SKIN_" in key) and not key.startswith("SLIME_"):
             return cov
     return None
 
