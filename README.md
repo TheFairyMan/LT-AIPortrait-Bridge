@@ -31,11 +31,11 @@ Back to your usual README's programming ⬇.
 ## Quick Start
 
 ### Option A — Windows Launcher (`run.bat`)
-Double-click [`run.bat`](run.bat) inside `AIPortrait-Bridge/`. It checks for Python and required packages from `requirements.txt` (prompting to install them via `pip` if missing), then starts `main.py`.
+Double-click [`run.bat`](run.bat) inside `LT-AIPortrait-Bridge/`. It checks for Python and required packages from `requirements.txt` (prompting to install them via `pip` if missing), then starts `main.py`.
 
 ### Option B — Manual CLI
 ```powershell
-cd AIPortrait-Bridge
+cd LT-AIPortrait-Bridge
 pip install -r requirements.txt
 python main.py
 ```
@@ -43,11 +43,11 @@ python main.py
 ### Optional: Packaging as a Standalone `.exe` (PyInstaller)
 If you want a standalone Windows executable instead of running Python directly:
 ```powershell
-cd AIPortrait-Bridge
+cd LT-AIPortrait-Bridge
 pip install pyinstaller
-pyinstaller --noconfirm --windowed --name AIPortrait-Bridge --add-data "config;config" main.py
+pyinstaller --noconfirm --windowed --name LT-AIPortrait-Bridge --add-data "config;config" main.py
 ```
-The compiled app will appear under `dist/AIPortrait-Bridge/AIPortrait-Bridge.exe`. Keep the `config/` folder alongside it (or copy custom workflows/settings into `config/`).
+The compiled app will appear under `dist/LT-AIPortrait-Bridge/LT-AIPortrait-Bridge.exe`. Keep the `config/` folder alongside it (or copy custom workflows/settings into `config/`).
 
 ---
 
