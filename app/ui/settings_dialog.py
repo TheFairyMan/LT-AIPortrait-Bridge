@@ -60,6 +60,7 @@ from app.llm_client import (
     test_llm_connection,
 )
 from app.models import BasePromptPreset, LoraEntry, RacePromptEntry, StylePreset
+from app.save_parser import DEFAULT_AGE_OFFSET, read_min_age_from_properties
 
 
 class SettingsDialog(QDialog):
@@ -101,6 +102,7 @@ class SettingsDialog(QDialog):
         self._build_race_prompts_tab()
         self._build_llm_tab()
         self._build_image_backend_tab()
+        self._build_game_settings_tab()
         self._build_paths_tab()
 
         buttons = QDialogButtonBox(
@@ -1092,7 +1094,120 @@ class SettingsDialog(QDialog):
         return out
 
     # ------------------------------------------------------------------
-    # Tab 4: Game & Save Paths
+    # Tab 5: Game Settings (Lilith's Throne & Fork-Specific Options)
+    # ------------------------------------------------------------------
+    def _build_game_settings_tab(self) -> None:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        game_cfg = self._working.get("game", {})
+        self._age_offset_initialized = bool(game_cfg.get("age_offset_initialized", False))
+        self._age_offset_user_edited = False
+
+        age_group = QGroupBox("Character Age Calculation (Vanilla & Forks)")
+        age_form = QFormLayout(age_group)
+
+        self.game_age_offset_spin = QSpinBox()
+        self.game_age_offset_spin.setRange(0, 100)
+        try:
+            init_offset = max(0, int(game_cfg.get("age_offset", DEFAULT_AGE_OFFSET)))
+        except (TypeError, ValueError):
+            init_offset = DEFAULT_AGE_OFFSET
+        self.game_age_offset_spin.setValue(init_offset)
+        self.game_age_offset_spin.valueChanged.connect(self._on_age_offset_manually_changed)
+
+        self.fetch_min_age_btn = QPushButton("Fetch from properties.xml")
+        self.fetch_min_age_btn.clicked.connect(lambda _checked=False: self._fetch_min_age_from_properties())
+
+        offset_row = QHBoxLayout()
+        offset_row.addWidget(self.game_age_offset_spin)
+        offset_row.addWidget(self.fetch_min_age_btn)
+        offset_row.addStretch()
+
+        self.age_offset_status_label = QLabel("")
+        self.age_offset_status_label.setWordWrap(True)
+
+        self.age_offset_info_label = QLabel(
+            "What this is for: Lilith's Throne calculates NPC ages by adding a minimum-age offset to "
+            "(current in-game year − birth year), and clamps both actual and apparent ages to at least this value. "
+            "Standard Lilith's Throne uses 18, while some forks store a custom <minAge value=\"...\"/> inside "
+            "<Game Root>/data/properties.xml (for example, 3).\n"
+            "When to change it: Leave at 18 for standard Lilith's Throne. If you play a fork or modded build "
+            "and NPC ages in LT-AIPortrait-Bridge don't match in-game ages, click 'Fetch from properties.xml' "
+            "or compare an NPC's in-game age against their birth year and enter the difference here."
+        )
+        self.age_offset_info_label.setObjectName("mutedLabel")
+        self.age_offset_info_label.setWordWrap(True)
+
+        age_form.addRow("Age Offset (minAge):", offset_row)
+        age_form.addRow("", self.age_offset_status_label)
+        age_form.addRow("", self.age_offset_info_label)
+        layout.addWidget(age_group)
+        layout.addStretch()
+
+        self.tabs.addTab(self._wrap_scroll(tab), "Game Settings")
+
+    def _on_age_offset_manually_changed(self, _value: int) -> None:
+        self._age_offset_user_edited = True
+
+    def _set_age_offset_status(self, message: str, ok: bool) -> None:
+        colour = "#4ade80" if ok else "#f87171"
+        self.age_offset_status_label.setStyleSheet(f"color: {colour}; font-weight: 500;")
+        self.age_offset_status_label.setText(message)
+
+    def _fetch_min_age_from_properties(self, game_folder_override: str | None = None) -> None:
+        if isinstance(game_folder_override, str) and game_folder_override.strip():
+            game_folder = game_folder_override.strip()
+        elif hasattr(self, "game_dir_edit") and self.game_dir_edit.text().strip():
+            game_folder = self.game_dir_edit.text().strip()
+        else:
+            game_folder = str(self._working.get("game_folder", "")).strip()
+            if not game_folder and hasattr(self, "save_dir_edit") and self.save_dir_edit.text().strip():
+                game_folder = self.save_dir_edit.text().strip()
+        if not game_folder:
+            self._set_age_offset_status(
+                "No Game Root Folder is configured yet. Set your Game Root Folder in the Paths tab, "
+                "or check the age offset manually in-game by comparing an NPC's birth year to their actual age "
+                "and using the difference as the Age Offset.",
+                ok=False,
+            )
+            return
+
+        result = read_min_age_from_properties(game_folder)
+        if result.status == "found" and result.min_age is not None:
+            self.game_age_offset_spin.blockSignals(True)
+            self.game_age_offset_spin.setValue(result.min_age)
+            self.game_age_offset_spin.blockSignals(False)
+            self._age_offset_initialized = True
+            self._age_offset_user_edited = True
+            self._set_age_offset_status(
+                f"Fetched <minAge value=\"{result.min_age}\"/> from data/properties.xml — "
+                f"Age Offset set to {result.min_age}.",
+                ok=True,
+            )
+        elif result.status == "missing_tag":
+            self._set_age_offset_status(
+                "<minAge> was not found in data/properties.xml (standard Lilith's Throne does not include this setting; "
+                "default offset is 18). If ages still look off, check the age offset manually in-game by comparing "
+                "an NPC's birth year to their actual age and using the difference as the Age Offset.",
+                ok=False,
+            )
+        elif result.status == "missing_file":
+            self._set_age_offset_status(
+                "Could not find data/properties.xml in the selected Game Root Folder. Verify your Game Root Folder "
+                "in the Paths tab, or check the age offset manually in-game by comparing an NPC's birth year to their "
+                "actual age and using the difference as the Age Offset.",
+                ok=False,
+            )
+        else:
+            self._set_age_offset_status(
+                f"Failed to read <minAge> from data/properties.xml ({result.error}). Please check the age offset "
+                "manually in-game by comparing an NPC's birth year to their actual age and using the difference as "
+                "the Age Offset.",
+                ok=False,
+            )
+
+    # ------------------------------------------------------------------
+    # Tab 6: Game & Save Paths
     # ------------------------------------------------------------------
     def _build_paths_tab(self) -> None:
         tab = QWidget()
@@ -1100,7 +1215,7 @@ class SettingsDialog(QDialog):
 
         self.game_dir_edit = QLineEdit(str(self._working.get("game_folder", "")))
         gd_btn = QPushButton("Browse...")
-        gd_btn.clicked.connect(lambda: self._pick_dir(self.game_dir_edit, "Select Lilith's Throne Game Folder"))
+        gd_btn.clicked.connect(self._pick_game_root_dir)
         gd_row = QHBoxLayout(); gd_row.addWidget(self.game_dir_edit, stretch=1); gd_row.addWidget(gd_btn)
 
         self.save_dir_edit = QLineEdit(str(self._working.get("save_folder", "")))
@@ -1123,6 +1238,29 @@ class SettingsDialog(QDialog):
         note.setWordWrap(True)
         form.addRow("", note)
         self.tabs.addTab(self._wrap_scroll(tab), "Paths")
+
+    def _pick_game_root_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Select Lilith's Throne Game Folder", self.game_dir_edit.text() or ""
+        )
+        if not chosen:
+            return
+        self.game_dir_edit.setText(chosen)
+        # First-time automatic check when the game folder is selected for the first time.
+        if not self._age_offset_initialized and not self._age_offset_user_edited:
+            result = read_min_age_from_properties(chosen)
+            self.game_age_offset_spin.blockSignals(True)
+            if result.status == "found" and result.min_age is not None:
+                self.game_age_offset_spin.setValue(result.min_age)
+                self._set_age_offset_status(
+                    f"Auto-fetched <minAge value=\"{result.min_age}\"/> from data/properties.xml — "
+                    f"Age Offset set to {result.min_age}.",
+                    ok=True,
+                )
+            else:
+                self.game_age_offset_spin.setValue(DEFAULT_AGE_OFFSET)
+            self.game_age_offset_spin.blockSignals(False)
+            self._age_offset_initialized = True
 
     @staticmethod
     def _wrap_scroll(content: QWidget) -> QScrollArea:
@@ -1251,9 +1389,27 @@ class SettingsDialog(QDialog):
                 ),
             },
         }
-        self._working["game_folder"] = self.game_dir_edit.text().strip()
+        game_folder_val = self.game_dir_edit.text().strip()
+        self._working["game_folder"] = game_folder_val
         self._working["save_folder"] = self.save_dir_edit.text().strip()
         self._working["include_player"] = bool(self.include_player_chk.isChecked())
+
+        # If a game folder was typed/set for the very first time without manual offset edits,
+        # auto-fetch <minAge> once; otherwise preserve the user's configured value.
+        age_offset_val = int(self.game_age_offset_spin.value())
+        age_init = bool(self._age_offset_initialized or self._age_offset_user_edited)
+        if game_folder_val and not age_init:
+            result = read_min_age_from_properties(game_folder_val)
+            age_offset_val = (
+                result.min_age
+                if (result.status == "found" and result.min_age is not None)
+                else DEFAULT_AGE_OFFSET
+            )
+            age_init = True
+        self._working["game"] = {
+            "age_offset": max(0, age_offset_val),
+            "age_offset_initialized": age_init,
+        }
 
         self.config.data = self._working
         self.config.set_custom_styles(self._custom_styles)

@@ -89,23 +89,42 @@ class TestSaveParser(unittest.TestCase):
 
         # Save date 2035-01-21
         now = datetime(2035, 1, 21, 0, 0)
-        # Born 2012-03-05 -> birthday NOT yet occurred in 2035 -> 22
-        age, app_age = calculate_character_age(now, 2012, "MARCH", 5)
-        self.assertEqual(age, 22)
-        self.assertEqual(app_age, 22)
 
-        # Born 2012-01-10 -> birthday ALREADY occurred in 2035 -> 23
-        age2, _ = calculate_character_age(now, 2012, "JANUARY", 10)
-        self.assertEqual(age2, 23)
+        # Player: born 2012-03-05 -> birthday NOT yet occurred in 2035 -> max(18, 22) = 22
+        age_p, app_p = calculate_character_age(now, 2012, "MARCH", 5, is_player=True, age_offset=18)
+        self.assertEqual(age_p, 22)
+        self.assertEqual(app_p, 22)
 
-        # Apparent age overrides
+        # Player: born 2012-01-10 -> birthday ALREADY occurred in 2035 -> max(18, 23) = 23
+        age_p2, _ = calculate_character_age(now, 2012, "JANUARY", 10, is_player=True, age_offset=18)
+        self.assertEqual(age_p2, 23)
+
+        # Vanilla LT NPC (age_offset=18): born 2028-01-01 in 2035 -> 18 + 7 = 25
+        age_v, app_v = calculate_character_age(now, 2028, "JANUARY", 1, is_player=False, age_offset=18)
+        self.assertEqual(age_v, 25)
+        self.assertEqual(app_v, 25)
+
+        # Fork NPC (age_offset=3): year 2023, born 2000 -> 3 + 23 = 26, diff=+2 -> apparent 28
+        fork_now = datetime(2023, 6, 1, 0, 0)
+        age_f, app_f = calculate_character_age(
+            fork_now, 2000, "JANUARY", 1, is_player=False, age_appearance_difference=2, age_offset=3
+        )
+        self.assertEqual(age_f, 26)
+        self.assertEqual(app_f, 28)
+
+        # Apparent age absolute override & lower clamping to age_offset
         age4, app_age4 = calculate_character_age(
-            now, 1990, "MAY", 1, age_appearance_absolute=30
+            now, 1990, "MAY", 1, is_player=True, age_appearance_absolute=30, age_offset=18
         )
         self.assertEqual(age4, 44)
         self.assertEqual(app_age4, 30)
 
-        # Full XML <coreInfo><date .../></coreInfo> parsing check
+        _, app_clamped = calculate_character_age(
+            now, 2028, "JANUARY", 1, is_player=False, age_appearance_absolute=1, age_offset=18
+        )
+        self.assertEqual(app_clamped, 18)
+
+        # Full XML <coreInfo><date .../></coreInfo> parsing check with default (18) and fork (3) offsets
         sample_npc = (ROOT / "examples" / "sample_npc.xml").read_text(encoding="utf-8")
         full_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -119,11 +138,55 @@ class TestSaveParser(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "AutoSave_Date.xml"
             p.write_text(full_xml, encoding="utf-8")
-            parsed = parse_save_file(p)
-        self.assertEqual(parsed.game_date, "2035-01-21")
-        # EnforcerPatrol born 2013-06-25 -> 21 on 2035-01-21
-        self.assertEqual(parsed.characters[0].age, 21)
-        self.assertEqual(parsed.characters[0].apparent_age, 21)
+            parsed_default = parse_save_file(p)
+            parsed_fork = parse_save_file(p, age_offset=3)
+            parsed_zero = parse_save_file(p, age_offset=0)
+        self.assertEqual(parsed_default.game_date, "2035-01-21")
+        # EnforcerPatrol born 2013-06-25 -> raw 21 on 2035-01-21
+        self.assertEqual(parsed_default.characters[0].age, 39)  # 18 + 21
+        self.assertEqual(parsed_default.characters[0].apparent_age, 39)
+        self.assertEqual(parsed_fork.characters[0].age, 24)  # 3 + 21
+        self.assertEqual(parsed_fork.characters[0].apparent_age, 24)
+        self.assertEqual(parsed_zero.characters[0].age, 21)  # 0 + 21
+
+    def test_read_min_age_from_properties_xml(self) -> None:
+        from app.save_parser import read_min_age_from_properties
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Missing properties.xml
+            res_missing = read_min_age_from_properties(root)
+            self.assertEqual(res_missing.status, "missing_file")
+            self.assertIsNone(res_missing.min_age)
+
+            data_dir = root / "data"
+            data_dir.mkdir()
+            prop = data_dir / "properties.xml"
+
+            # 2. properties.xml exists without <minAge>
+            prop.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<properties><settings><fontSize value="18"/></settings></properties>\n',
+                encoding="utf-8",
+            )
+            res_no_tag = read_min_age_from_properties(root)
+            self.assertEqual(res_no_tag.status, "missing_tag")
+            self.assertIsNone(res_no_tag.min_age)
+
+            # 3. properties.xml with <minAge value="3"/>
+            prop.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<properties><settings><fontSize value="18"/><minAge value="3"/></settings></properties>\n',
+                encoding="utf-8",
+            )
+            res_found = read_min_age_from_properties(root)
+            self.assertEqual(res_found.status, "found")
+            self.assertEqual(res_found.min_age, 3)
+
+            # 4. Malformed XML
+            prop.write_text("<properties><settings><minAge value='abc'/></settings></properties>", encoding="utf-8")
+            res_err = read_min_age_from_properties(root)
+            self.assertEqual(res_err.status, "parse_error")
 
 
 if __name__ == "__main__":

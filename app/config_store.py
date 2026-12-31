@@ -5,7 +5,7 @@ import json
 import re
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.models import (
     A1111Config,
@@ -15,6 +15,7 @@ from app.models import (
     RacePromptEntry,
     StylePreset,
 )
+from app.save_parser import DEFAULT_AGE_OFFSET, MinAgeFetchResult, read_min_age_from_properties
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = APP_ROOT / "config"
@@ -25,13 +26,16 @@ DEFAULT_COMFY_WORKFLOW_PATH = CONFIG_DIR / "comfyui_workflow_example.json"
 DEFAULT_BASE_PROMPT = (
     "You are an expert image-prompt writer creating a single character portrait prompt "
     "for an anime/fantasy RPG character.\n"
-    "Convert the provided structured character data into a vivid, faithful visual prompt.\n"
+    "Adapt the provided structured character data into a vivid, faithful visual prompt matching the chosen style "
+    "(for tag-based or mixed styles, split compound attributes such as hair length, style, colour/pattern, and eye details "
+    "into clean separate tags rather than copying phrases verbatim).\n"
     "Follow this strict priority ordering from left to right:\n"
     "1. Core identity: subject tag (use 1boy and otoko no ko for feminine-male / trap characters, "
     "never 1girl), exact age / age impression (do NOT default everyone to mid-20s), "
     "species/subspecies, any provided Race Prompt snippet, and skin/slime/fur/scale material & colour. "
     "Do NOT output redundant gender-presentation labels like 'feminine female', 'masculine female', or 'feminine male' verbatim.\n"
-    "2. Head & face: hair style, length, and colour; eyes (ALWAYS preserve exact eye colour, "
+    "2. Head & face: hair style, length, and colour (include 'multicolored hair' and pattern styling when multicolored); "
+    "eyes (ALWAYS preserve exact eye colour, include 'heterochromia' when two eye colours are present, "
     "iris/pupil shape, and makeup); ears, horns, antennae, facial hair, lips, and expression cues.\n"
     "3. Body & build: use clear relative stature cues (e.g., very short, petite, average height, tall) "
     "and natural bust/chest wording (do NOT use vague words like sizeable). Any raw cm heights or bra cup "
@@ -49,6 +53,9 @@ DEFAULT_BASE_PROMPT = (
     "pulled down/up, shifted aside) or otherwise clearly visible. "
     "Respect any explicitly empty/missing slots, displaced garment states, or state of undress "
     "(e.g., no shirt, no pants, barefoot, nude) and do NOT invent unmentioned clothes. "
+    "When clothing leaves human/non-morphed body parts uncovered (such as bare stomach/midriff, bare arms, "
+    "bare legs, or barefoot human feet when unshod/nude), mention those exposed body parts clearly so the "
+    "image generator renders them accurately instead of morphing or omitting them. "
     "Include weapons ONLY if listed under Equipped Weapons or explicitly requested in Extra Notes.\n"
     "Rules:\n"
     "- Mention genitals ONLY if explicitly listed in the provided data as exposed/visible AND visible within "
@@ -72,11 +79,15 @@ BUILTIN_BASE_PROMPTS: List[Dict[str, Any]] = [
         "name": "Concise Tag-Focused (SDXL / Pony / Illustrious)",
         "built_in": True,
         "text": (
-            "Convert the character data into a tight, accurate comma-separated image prompt.\n"
+            "Adapt the character data into clean, concise comma-separated visual tags matching the target prompting style — "
+            "do NOT copy multi-trait phrases verbatim with a comma at the end; split compound attributes (such as hair length, "
+            "hair style, hair colour/pattern, eye colour, and pupil shape) into separate individual tags, and keep each garment's "
+            "colours attached to that garment without internal commas.\n"
             "Order: 1) subject tag (1boy, otoko no ko for feminine-male/trap; 1girl for female — never output "
             "'feminine female', 'masculine female', or 'feminine male'), age impression, "
             "species (plus any Race Prompt snippet), material & colour (slime/skin/fur/scales); "
-            "2) hair, exact eye colour & pupils, ears/horns, face; "
+            "2) hair length, hair style, hair colour (plus 'multicolored hair' and pattern tags when multicolored), "
+            "exact eye colour (plus 'heterochromia' when two eye colours are present), pupils, ears/horns, face; "
             "3) relative height, build, muscle, natural chest/bust wording (no 'sizeable'), "
             "hips, ass (never 'rear'), tail/wings — treat any '(ref: ... cm)', '(ref: ...-cup)', or "
             "'girly hips' / 'womanly hips' / 'manly hips' notes as reference ONLY and NEVER output raw cm, "
@@ -84,7 +95,9 @@ BUILTIN_BASE_PROMPTS: List[Dict[str, Any]] = [
             "'narrow'/'wide' hip descriptors like 'very narrow hips', 'wide hips', 'very wide hips' may be used directly); "
             "4) ONLY visible listed clothing items with deduplicated colours and any displaced/open states — "
             "do NOT include covered/concealed underlayers (underwear, bras, socks hidden under outer clothes) "
-            "unless displaced/open/visible; honor missing/empty slots (never invent clothing) and include weapons ONLY if listed. "
+            "unless displaced/open/visible; honor missing/empty slots (never invent clothing), mention exposed "
+            "human body parts when uncovered (e.g. bare stomach/midriff, bare limbs, barefoot when unshod/nude), "
+            "and include weapons ONLY if listed. "
             "Mention genitals ONLY when explicitly listed as exposed/visible and within portrait framing.\n"
             "Output ONLY the prompt tags with no commentary or quality/art-style tags unless instructed below."
         ),
@@ -107,7 +120,9 @@ BUILTIN_BASE_PROMPTS: List[Dict[str, Any]] = [
             "with 'narrow' or 'wide' such as 'narrow hips', 'wide hips', or 'very wide hips' may be used directly). "
             "Finally describe ONLY the visible garments by worn slot, omitting covered/concealed underlayers (like "
             "underwear, bras, or socks hidden beneath outer garments) unless explicitly displaced, opened, or visible, "
-            "while honoring any displaced states, missing/empty slots, and including weapons ONLY if explicitly listed. "
+            "while honoring any displaced states, missing/empty slots, mentioning uncovered human body parts clearly "
+            "(such as bare stomach/midriff, bare arms/legs, and barefoot human feet when unshod or nude), and "
+            "including weapons ONLY if explicitly listed. "
             "Only describe genitals if explicitly listed as exposed and visible in the portrait framing.\n"
             "Output ONLY the prompt text with no preamble or quality/art-style tags unless instructed below."
         ),
@@ -139,9 +154,11 @@ BUILTIN_STYLES: List[Dict[str, Any]] = [
         "mode": "tags",
         "built_in": True,
         "llm_instruction": (
-            "Format the output strictly as concise, lowercase, comma-separated Danbooru-style visual tags "
-            "(e.g., 1girl, cat girl, light skin, red bob cut hair, green eyes, vertical pupils, maid dress). "
-            "Do not write full sentences."
+            "Adapt the character data strictly into concise, lowercase, comma-separated Danbooru-style visual tags. "
+            "Do NOT copy compound prose phrases verbatim — split hair length, hair style, hair colour/pattern, "
+            "eye colour, and pupil shape into separate concise tags, include 'multicolored hair' for multi-colour hair "
+            "patterns and 'heterochromia' for two-coloured eyes, and keep each garment's colours attached to that "
+            "garment without internal commas. Do not write full sentences."
         ),
     },
     {
@@ -151,9 +168,11 @@ BUILTIN_STYLES: List[Dict[str, Any]] = [
         "mode": "mixed",
         "built_in": True,
         "llm_instruction": (
-            "Use a hybrid format: begin with punchy comma-separated visual tags for core identity, species, "
-            "hair, and eyes, then transition smoothly into brief descriptive phrases for body build, "
-            "distinctive traits, and clothing."
+            "Use a hybrid format: adapt core identity, species, hair, and eyes into clean, separate comma-separated "
+            "visual tags (splitting hair length, hair style, hair colour/pattern, eye colour, and pupil shape rather "
+            "than copying compound phrases verbatim; include 'multicolored hair' for multi-colour hair patterns and "
+            "'heterochromia' for two-coloured eyes), then transition smoothly into brief descriptive phrases for "
+            "body build, distinctive traits, and clothing (keeping multi-colour clothing items free of internal commas)."
         ),
     },
 ]
@@ -166,6 +185,10 @@ def get_default_settings() -> Dict[str, Any]:
         "save_folder": "",
         "last_save_file": "",
         "include_player": True,
+        "game": {
+            "age_offset": DEFAULT_AGE_OFFSET,
+            "age_offset_initialized": False,
+        },
         "llm": {
             "enabled": False,
             "provider": "openai",  # openai, koboldcpp, openrouter, deepseek, novelai_text, openai_cloud, anthropic, gemini, aihorde_text
@@ -436,6 +459,47 @@ class ConfigStore:
     def get_a1111_config(self) -> A1111Config:
         """Return typed A1111 / Forge-neo configuration."""
         return A1111Config.from_dict(self.data.get("image_backend", {}).get("a1111", {}))
+
+    def get_age_offset(self) -> int:
+        """Return configured Lilith's Throne age offset (default 18)."""
+        raw = self.data.get("game", {}).get("age_offset", DEFAULT_AGE_OFFSET)
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return DEFAULT_AGE_OFFSET
+
+    def is_age_offset_initialized(self) -> bool:
+        """True once the initial first-time properties.xml check or manual override occurred."""
+        return bool(self.data.get("game", {}).get("age_offset_initialized", False))
+
+    def set_age_offset(self, value: int, mark_initialized: bool = True) -> None:
+        """Update the configured age offset in memory."""
+        game_cfg = self.data.setdefault("game", {})
+        game_cfg["age_offset"] = max(0, int(value))
+        if mark_initialized:
+            game_cfg["age_offset_initialized"] = True
+
+    def initialize_age_offset_from_game_folder(
+        self,
+        game_folder: str | Path,
+    ) -> Optional[MinAgeFetchResult]:
+        """Auto-fetch <minAge> from data/properties.xml ONLY on first game folder load.
+
+        If ``age_offset_initialized`` is already True, does nothing so user edits or
+        previously fetched values are never reset on subsequent startups.
+        """
+        if self.is_age_offset_initialized():
+            return None
+        folder_str = str(game_folder or "").strip()
+        if not folder_str:
+            return None
+
+        result = read_min_age_from_properties(folder_str)
+        if result.status == "found" and result.min_age is not None:
+            self.set_age_offset(result.min_age, mark_initialized=True)
+        else:
+            self.set_age_offset(DEFAULT_AGE_OFFSET, mark_initialized=True)
+        return result
 
 
 def make_style_key(name: str) -> str:

@@ -6,25 +6,36 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QThread, Signal
 
-from app.image_backends import generate_image
+from app.image_backends import generate_image_with_metadata
 from app.llm_client import refine_prompt_with_llm
 from app.models import LoraEntry, ParsedSave
 from app.portrait_manager import save_portrait_bytes
-from app.save_parser import parse_save_file
+from app.save_parser import DEFAULT_AGE_OFFSET, parse_save_file
 
 
 class SaveParseWorker(QThread):
     finished_save = Signal(object)  # ParsedSave
     failed = Signal(str)
 
-    def __init__(self, save_path: Path, include_player: bool = True, parent=None) -> None:
+    def __init__(
+        self,
+        save_path: Path,
+        include_player: bool = True,
+        age_offset: int = DEFAULT_AGE_OFFSET,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.save_path = save_path
         self.include_player = include_player
+        self.age_offset = max(0, int(age_offset))
 
     def run(self) -> None:
         try:
-            parsed: ParsedSave = parse_save_file(self.save_path, include_player=self.include_player)
+            parsed: ParsedSave = parse_save_file(
+                self.save_path,
+                include_player=self.include_player,
+                age_offset=self.age_offset,
+            )
             self.finished_save.emit(parsed)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -82,7 +93,7 @@ class ImageGenWorker(QThread):
 
     def run(self) -> None:
         try:
-            raw = generate_image(
+            raw, gen_meta = generate_image_with_metadata(
                 provider=self.provider,
                 backend_cfg=self.backend_cfg,
                 positive_prompt=self.positive_prompt,
@@ -96,6 +107,7 @@ class ImageGenWorker(QThread):
                 character_id=self.character_id,
                 prefix="portrait",
                 ext=".png",
+                metadata=gen_meta,
             )
             self.finished_image.emit(str(saved_path))
         except Exception as exc:

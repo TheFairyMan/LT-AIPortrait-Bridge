@@ -5,6 +5,96 @@ All notable codebase updates to **LT-AIPortrait-Bridge** are documented here.
 
 ---
 
+## [v1.08] — 2026-12-31
+
+### Added
+- **Editable `Steps` & `CFG` in Review Portrait Prompt** (`app/ui/prompt_review_dialog.py`, `app/image_backends.py`, `app/ui/main_window.py`):
+  - Added editable `Steps` and `CFG` controls alongside Seed, Sampler, Scheduler, and Width × Height (shown for backends that support them, and populated automatically when retrying from **PNG Info**).
+- **Tail length & girth descriptors with trailing `(ref: ...)`** (`app/lt_enums.py`, `app/prompt_builder.py`):
+  - Added `tail_girth_descriptor()`, `tail_length_descriptor()`, and `format_tail_description()` aligned with `Tail.java` (`lengthAsPercentageOfHeight × height_cm`) and `PenetrationGirth.java`, outputting natural length/thickness wording in Direct Mode and trailing `(ref: length ~X cm / Y% height, girth: Z)` in LLM Mode and Appearance Summary.
+
+### Fixed / Improved
+- **Reuse-Seed button icon clipping** (`app/ui/main_window.py`): Added compact `padding: 0px; font-size: 16px;` styling and `30×28` sizing to the `↻` button so global `QPushButton` padding no longer clips the symbol down to a dot.
+- **Comma-separated multi-LoRA injection** (`app/image_backends.py`): Changed `apply_loras_to_prompt()` to join multiple `<lora:name:weight>` entries with `", "` (comma after each LoRA except the last).
+- **Trailing `(ref: ... cm)` placement on genitals** (`app/prompt_builder.py`): Moved `(ref: ... cm)` to the end of penis and clitoris descriptions (e.g., `exposed average-sized girthy ferret sheathed tapered penis (ref: 18 cm)` and `and big clitoris (ref: 2 cm)`) instead of injecting it mid-phrase.
+- **Barefoot & exposed human body-part guidance** (`app/prompt_builder.py`, `app/config_store.py`, `config/default_settings.json`):
+  - Explicitly includes `barefoot` for non-morphed (human-legged) characters when nude or wearing neither footwear nor socks, and adds conditional barefoot guidance for Custom Clothes when footwear/socks/full outfits aren't mentioned (excluded when legs are morphed).
+  - Updated all 3 built-in default LLM base prompts to instruct mentioning uncovered human body parts clearly (such as bare stomach/midriff, bare arms/legs, and barefoot human feet).
+- **Unit tests** (`tests/test_portrait_manager.py`, `tests/test_png_metadata_and_furry.py`): Added coverage for comma-separated multi-LoRAs, `Steps`/`CFG` review controls, `↻` button styling, trailing genital `(ref: ... cm)`, tail length/girth descriptors, and barefoot rules across nude, equipped, custom, socks-only, and morphed-leg characters.
+
+---
+
+## [v1.07] — 2026-12-31
+
+### Added
+- **PNG / EXIF generation metadata preservation & parser** (`app/png_metadata.py`, `app/portrait_manager.py`, `app/image_backends.py`, `app/ui/workers.py`):
+  - Fixed Pillow portrait saving so ALL native PNG text chunks (`parameters` from A1111/Forge, `prompt` + `workflow` from ComfyUI, `Comment`/`Description` from NovelAI) are preserved instead of stripped.
+  - Added `generate_image_with_metadata()` and fallback A1111-compatible `parameters` PNG chunk embedding so every backend retains prompt, negative prompt, resolved seed, sampler, scheduler, steps, CFG, size, and checkpoint/model metadata.
+  - Added `read_image_metadata()` supporting PNG text chunks (A1111/Forge, ComfyUI, NovelAI) and JPEG/WebP EXIF `UserComment` / `ImageDescription`.
+- **PNG Info viewer dialog & Retry Generation** (`app/ui/png_info_dialog.py`, `app/ui/main_window.py`):
+  - Added a **PNG Info** button right beside **Refresh** in the portrait gallery showing saved prompt, negative prompt, seed, sampler, scheduler, steps/CFG, size, checkpoint/model, and raw metadata (or a clear error if the file has no metadata).
+  - Added a **Retry Generation** button inside PNG Info that reopens **Review Portrait Prompt** pre-filled with the image's prompt, negative prompt, seed, sampler, scheduler, and size ready to edit.
+- **Editable Generation Parameters in Review Portrait Prompt** (`app/ui/prompt_review_dialog.py`, `app/image_backends.py`):
+  - Added an editable **Generation Parameters** panel (Seed, Sampler, Scheduler, Width × Height) dynamically adapted to the active backend's capabilities via `get_provider_capabilities()`.
+- **Main-window Seed Override & Reuse Seed controls** (`app/ui/main_window.py`):
+  - Added a numeric-only **seed override** box (grey placeholder `"seed override"`, priority tooltip, empty by default) on the top-right of **Character Portrait Gallery** that overrides the backend seed whenever non-empty.
+  - Added a **`↻`** icon button beside it (`"Reuse Seed from selected picture."`) that extracts and populates the selected portrait's seed or plays the system error beep if no seed metadata exists.
+
+### Fixed / Improved
+- **Eye `c2` / false heterochromia fix** (`app/prompt_builder.py`, `app/lt_enums.py`):
+  - Respected `covering_uses_second_colour()` for eye coverings so plain `EYE_IRISES` ignores leftover `c2` (fixing Kotaro's black eyes falsely showing `the black and brown eyes (heterochromia)`), while true `EYE_IRISES_HETEROCHROMATIC` characters (like Harley Price) retain both colours and `heterochromia`.
+  - Stripped stray leading `"the "` article on modded colours such as `"Phobos_the black"` → `"black"`.
+- **Furry / anthro body, limb, and ear/tail/wing colour parsing** (`app/prompt_builder.py`):
+  - Added `_find_part_covering()` so kemonomimi and morph ears, tails, and wings include their actual colours (e.g., `white rat ears`, `pale pink rat tail`) without turning human-bodied kemonomimi into furries.
+  - Added `anthro` / `furry` signalling, full morph coat resolution (including `HORSE_HAIR`, `_WOOL`, `_FUR`, `_SCALES`, `_FEATHERS`, `_FEATHER`, `_CHITIN`), omission of leftover `HUMAN` skin on furred/scaled torsos, `anthropomorphic <race> face/muzzle`, and transformed limb/foot descriptions (`digitigrade`, `hooved`) for true furry/anthro morphs.
+- **Unit tests** (`tests/test_png_metadata_and_furry.py`, `tests/test_prompt_builder.py`, `tests/test_cloud_and_launcher.py`): Added full test coverage for `EYE_IRISES` vs `EYE_IRISES_HETEROCHROMATIC`, furry/anthro & kemonomimi part colours, PNG/EXIF metadata round-tripping, PNG Info dialog, Prompt Review parameter overrides, and gallery seed override / reuse-seed controls.
+
+---
+
+## [v1.06] — 2026-12-31
+
+### Added
+- **Modular hair/covering pattern mappings** (`app/lt_enums.py`):
+  - Added modular `HAIR_PATTERN_TAG_TEMPLATES`, `HAIR_PATTERN_NATURAL_TEMPLATES`, `HAIR_PATTERN_DISPLAY_NAMES`, `HAIR_STYLE_TAG_OVERRIDES`, and `covering_uses_second_colour()` aligned with Lilith's Throne's `CoveringPattern.java` for future Prompt Builder Editor customization.
+  - Supports `HIGHLIGHTS` (`<color> highlights`), `STRIPED` (`<color> striped hair`), `MOTTLED` (`<color> patchy hair, dappled <color> hair`), `SPOTTED` (`<color> spotted hair`), `MARKED` (`two-tone hair, <color> colored inner hair`), and `OMBRE` (`two-tone hair, gradient hair, <color> colored tips`).
+- **Retry button on Image Generation Error dialog** (`app/ui/main_window.py`):
+  - Preserves the last submitted positive & negative prompts and adds a **Retry** button to the error dialog that reopens **Review Portrait Prompt** with the prompt intact so users can retry or copy/save it.
+
+### Fixed / Improved
+- **Hair pattern & single-colour `NONE` parsing** (`app/prompt_builder.py`, `app/lt_enums.py`):
+  - Ignored leftover secondary colour `c2` when hair/coat/covering `pattern` is `NONE` / plain (fixing single-colour hair like Harley Price's ginger hair incorrectly reporting `ginger and blonde`).
+  - Displayed active non-`NONE` hair patterns in **Character Disambiguation Details** and prompts.
+- **Direct Mode prompt formatting** (`app/prompt_builder.py`):
+  - Removed internal commas from multi-colour garments in Direct `Danbooru Tags` and `Mixed` modes (e.g., `green white and steel low-top skater shoes`) so colours remain attached to their garment.
+  - Fixed `analyze_missing_clothing_slots()` so displaced garments (such as a pulled-up/lifted skirt) are not falsely reported as missing bottoms, and switched Direct `Danbooru Tags` / `Mixed` missing-slot cues to concise tags (`barefoot`, `topless`/`shirtless`, `no pants`/`bottomless`) instead of emitting `"no pants/bottoms covering groin"`.
+  - Inserted `heterochromia` before multi-coloured eyes and structured multi-coloured hair tags as `<length> hair, <style>, multicolored hair, <c1> hair, <pattern_tags>`.
+- **LLM-assisted prompt adaptation & hints** (`app/config_store.py`, `config/default_settings.json`, `app/prompt_builder.py`):
+  - Updated built-in `Danbooru Tags` & `Mixed` style instructions and base prompts to explicitly instruct LLMs to adapt and split compound traits into clean separate tags instead of copying phrases verbatim.
+  - Added conditional `(Heterochromia: ...)` and `(Multicolored Hair: ...)` guidance lines in LLM user messages when a character has two-coloured eyes or multi-coloured hair.
+- **Preserved active character selection during search filtering** (`app/ui/main_window.py`):
+  - Typing or deleting text in the character search bar now keeps the currently selected character active as long as they still match the filter, resetting to row 0 only when they no longer match.
+- **Unit tests** (`tests/test_prompt_builder.py`, `tests/test_cloud_and_launcher.py`): Added tests covering plain vs. all 6 multi-colour hair patterns, heterochromia, comma-free multi-colour shoes, displaced skirts, LLM instructions/hints, search-selection preservation, and image-failure Retry reopening.
+
+---
+
+## [v1.05] — 2026-12-31
+
+### Added
+- **Game Settings tab & configurable Age Offset (`minAge`)** (`app/ui/settings_dialog.py`, `app/config_store.py`, `config/default_settings.json`, `app/save_parser.py`, `app/ui/workers.py`, `app/ui/main_window.py`):
+  - Added a new scrollable **Game Settings** tab in Settings with an **Age Offset (minAge)** field (default `18`), explanatory info text, and a **Fetch from properties.xml** button.
+  - Added streaming `read_min_age_from_properties()` in `app/save_parser.py` to read `<properties><settings><minAge value="..."/>` from `<Game Root>/data/properties.xml` without loading the entire file into memory.
+  - Displays green confirmation text when `<minAge>` is fetched (updating the field automatically), and distinct red error messages when `<minAge>` is absent vs. when `data/properties.xml` cannot be found—both instructing the user how to determine the offset manually in-game from birth year vs. actual age.
+  - Automatically checks `data/properties.xml` once when a Game Root Folder is selected for the first time (defaulting to `18` if absent), without resetting or refetching on subsequent startups so manual overrides are preserved.
+  - Automatically re-parses the currently loaded save when Age Offset (or `include_player`) is changed in Settings.
+
+### Fixed / Changed
+- **Fixed `Fetch from properties.xml` button signal bug** (`app/ui/settings_dialog.py`): Prevented Qt's `QPushButton.clicked(bool)` signal argument (`False`) from overwriting `game_folder_override` in `_fetch_min_age_from_properties()`, and added fallback to `settings.json`'s `game_folder` / `save_folder`.
+- **Vanilla & fork-compatible age calculation** (`app/save_parser.py`):
+  - Restructured `calculate_character_age()` to mirror Lilith's Throne's `GameCharacter.getAgeValue()` / `getAppearsAsAgeValue()` using the configurable `age_offset` instead of a hardcoded `18` (NPC `actual_age = age_offset + raw_years`, player `actual_age = max(age_offset, raw_years)`, and `apparent_age` clamped to at least `age_offset`), fixing both vanilla (`18`) and fork (e.g., `<minAge value="3"/>`) age discrepancies.
+- **Unit tests** (`tests/test_save_parser.py`, `tests/test_backends_and_llm.py`): Added coverage for player/NPC age calculations across default (`18`), fork (`3`), and `0` offsets, `read_min_age_from_properties()` states, one-time auto-initialization, and the **Game Settings** UI controls/messages.
+
+---
+
 ## [v1.04] — 2026-12-28
 
 ### Fixed / Improved

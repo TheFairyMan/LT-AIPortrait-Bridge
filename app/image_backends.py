@@ -15,6 +15,28 @@ import zipfile
 import requests
 
 from app.models import A1111Config, LoraEntry
+from app.png_metadata import GenerationMetadata, parse_a1111_parameters
+
+# Modular provider capability matrix used by PromptReviewDialog & MainWindow.
+PROVIDER_CAPABILITIES: Dict[str, Dict[str, bool]] = {
+    "a1111": {"seed": True, "sampler": True, "scheduler": True, "steps": True, "cfg": True, "size": True},
+    "comfyui": {"seed": True, "sampler": True, "scheduler": True, "steps": True, "cfg": True, "size": True},
+    "aihorde": {"seed": True, "sampler": True, "scheduler": False, "steps": True, "cfg": True, "size": True},
+    "novelai": {"seed": True, "sampler": True, "scheduler": False, "steps": True, "cfg": True, "size": True},
+    "openai_images": {"seed": False, "sampler": False, "scheduler": False, "steps": False, "cfg": False, "size": True},
+    "gemini_imagen": {"seed": False, "sampler": False, "scheduler": False, "steps": False, "cfg": False, "size": False},
+}
+
+
+def get_provider_capabilities(provider: str) -> Dict[str, bool]:
+    """Return which editable generation parameters are supported by an image backend."""
+    key = (provider or "comfyui").strip().lower()
+    return dict(
+        PROVIDER_CAPABILITIES.get(
+            key,
+            {"seed": True, "sampler": False, "scheduler": False, "steps": True, "cfg": True, "size": True},
+        )
+    )
 
 DEFAULT_A1111_SCHEDULERS: List[str] = [
     "Automatic",
@@ -169,6 +191,8 @@ def inject_comfyui_workflow(
     cfg = float(comfy_cfg.get("cfg", 6.5))
     width = int(comfy_cfg.get("width", 832))
     height = int(comfy_cfg.get("height", 1216))
+    sampler_override = str(comfy_cfg.get("sampler_name", "")).strip()
+    scheduler_override = str(comfy_cfg.get("scheduler", "")).strip()
 
     sampler_nodes = (
         [sampler_node_cfg] if sampler_node_cfg and sampler_node_cfg in wf else list(wf.keys())
@@ -190,6 +214,10 @@ def inject_comfyui_workflow(
                 inputs["steps"] = steps
             if "cfg" in inputs:
                 inputs["cfg"] = cfg
+            if sampler_override and "sampler_name" in inputs:
+                inputs["sampler_name"] = sampler_override
+            if scheduler_override and "scheduler" in inputs:
+                inputs["scheduler"] = scheduler_override
             if sampler_node_cfg:
                 break
 
@@ -391,7 +419,8 @@ def apply_loras_to_prompt(prompt: str, loras: List[LoraEntry]) -> str:
     if not additions:
         return prompt
     base = prompt.strip().strip(",")
-    return f"{base}, {' '.join(additions)}" if base else " ".join(additions)
+    joined = ", ".join(additions)
+    return f"{base}, {joined}" if base else joined
 
 
 def build_a1111_txt2img_payload(
@@ -691,3 +720,160 @@ def generate_image(
     if handler is None:
         raise ValueError(f"Unsupported image backend provider: {provider}")
     return handler(backend_cfg, positive_prompt, negative_prompt)
+
+
+def _extract_comfyui_workflow_meta(injected: Dict[str, Any]) -> Tuple[Optional[int], str, str, str]:
+    """Read effective (seed, sampler, scheduler, checkpoint) from an injected ComfyUI workflow."""
+    seed: Optional[int] = None
+    sampler = ""
+    scheduler = ""
+    model = ""
+    for node in injected.values():
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type", "")).lower()
+        inputs = node.get("inputs", {})
+        if not isinstance(inputs, dict):
+            continue
+        if "ksampler" in cls:
+            if seed is None:
+                raw_s = inputs.get("seed", inputs.get("noise_seed"))
+                if isinstance(raw_s, int):
+                    seed = raw_s
+            sampler = sampler or str(inputs.get("sampler_name", "")).strip()
+            scheduler = scheduler or str(inputs.get("scheduler", "")).strip()
+        elif "checkpointloader" in cls and not model:
+            model = str(inputs.get("ckpt_name", "")).strip()
+    return seed, sampler, scheduler, model
+
+
+def generate_image_with_metadata(
+    provider: str,
+    backend_cfg: Dict[str, Any] | A1111Config,
+    positive_prompt: str,
+    negative_prompt: str,
+    loras: Optional[List[LoraEntry]] = None,
+) -> Tuple[bytes, GenerationMetadata]:
+    """Generate an image and return ``(raw_bytes, GenerationMetadata)`` with resolved seed/params."""
+    key = (provider or "comfyui").strip().lower()
+    cfg_dict = backend_cfg.to_dict() if isinstance(backend_cfg, A1111Config) else dict(backend_cfg or {})
+
+    # Pre-resolve random seed (-1) once so both the backend call and saved metadata record the exact seed!
+    resolved_seed: Optional[int] = None
+    if key in {"a1111", "comfyui", "novelai"}:
+        try:
+            raw_seed = int(cfg_dict.get("seed", -1))
+        except (TypeError, ValueError):
+            raw_seed = -1
+        resolved_seed = resolve_seed(raw_seed)
+        cfg_dict["seed"] = resolved_seed
+    elif key == "aihorde":
+        raw_seed_str = str(cfg_dict.get("seed", "")).strip()
+        if raw_seed_str.isdigit():
+            resolved_seed = int(raw_seed_str)
+        else:
+            resolved_seed = resolve_seed(-1)
+            cfg_dict["seed"] = str(resolved_seed)
+
+    if key == "a1111":
+        cfg = _coerce_a1111_cfg(cfg_dict)
+        base = _clean_url(cfg.base_url)
+        if not base:
+            raise ValueError("A1111 / Forge-neo base URL is not configured.")
+        timeout = max(15, int(cfg.timeout_seconds))
+        payload = build_a1111_txt2img_payload(cfg, positive_prompt, negative_prompt, loras=loras)
+        resp = requests.post(f"{base}/sdapi/v1/txt2img", json=payload, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        images = data.get("images", []) if isinstance(data, dict) else []
+        if not images:
+            raise RuntimeError("A1111 / Forge-neo returned no images.")
+        raw_b64 = str(images[0])
+        if "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        img_bytes = base64.b64decode(raw_b64)
+
+        meta = GenerationMetadata(
+            positive_prompt=str(payload.get("prompt", positive_prompt)),
+            negative_prompt=negative_prompt,
+            seed=int(payload.get("seed", resolved_seed or 0)),
+            sampler=str(payload.get("sampler_name", "")),
+            scheduler=str(payload.get("scheduler", "")),
+            steps=int(payload.get("steps", cfg.steps)),
+            cfg_scale=float(payload.get("cfg_scale", cfg.cfg_scale)),
+            width=int(payload.get("width", cfg.width)),
+            height=int(payload.get("height", cfg.height)),
+            model=cfg.checkpoint.strip(),
+            provider="a1111",
+            source_format="A1111 / Forge PNG Parameters",
+        )
+        # Enrich with server-returned `info` JSON (actual checkpoint name, exact seed, infotext)
+        info_raw = data.get("info") if isinstance(data, dict) else None
+        if isinstance(info_raw, str) and info_raw.strip():
+            try:
+                info_obj = json.loads(info_raw)
+                if isinstance(info_obj, dict):
+                    infotexts = info_obj.get("infotexts")
+                    if isinstance(infotexts, list) and infotexts and isinstance(infotexts[0], str):
+                        parsed_info = parse_a1111_parameters(infotexts[0])
+                        if parsed_info.has_any_info:
+                            meta = parsed_info
+                            meta.provider = "a1111"
+                    if info_obj.get("seed") is not None:
+                        meta.seed = int(info_obj["seed"])
+                    if info_obj.get("sd_model_name") and not meta.model:
+                        meta.model = str(info_obj["sd_model_name"])
+            except (ValueError, TypeError):
+                pass
+        return img_bytes, meta
+
+    img_bytes = generate_image(key, cfg_dict, positive_prompt, negative_prompt, loras=loras)
+
+    # Build normalized fallback metadata for ComfyUI & cloud providers
+    sampler = str(cfg_dict.get("sampler_name") or cfg_dict.get("sampler") or "").strip()
+    scheduler = str(cfg_dict.get("scheduler", "")).strip()
+    model = str(cfg_dict.get("model") or cfg_dict.get("checkpoint") or "").strip()
+    width = cfg_dict.get("width")
+    height = cfg_dict.get("height")
+    if key == "openai_images" and isinstance(cfg_dict.get("size"), str) and "x" in cfg_dict["size"].lower():
+        parts = cfg_dict["size"].lower().split("x", 1)
+        try:
+            width, height = int(parts[0]), int(parts[1])
+        except ValueError:
+            pass
+    if key == "comfyui":
+        # Inspect workflow JSON for sampler/scheduler/model if not overridden
+        wf_path_str = str(cfg_dict.get("workflow_path", "")).strip()
+        if wf_path_str:
+            wf_path = Path(wf_path_str)
+            if not wf_path.is_absolute():
+                wf_path = Path(__file__).resolve().parent.parent / wf_path
+            if wf_path.is_file():
+                try:
+                    wf = json.loads(wf_path.read_text(encoding="utf-8"))
+                    inj = inject_comfyui_workflow(wf, positive_prompt, negative_prompt, cfg_dict)
+                    w_seed, w_samp, w_sched, w_model = _extract_comfyui_workflow_meta(inj)
+                    resolved_seed = w_seed if w_seed is not None else resolved_seed
+                    sampler = sampler or w_samp
+                    scheduler = scheduler or w_sched
+                    model = model or w_model
+                except Exception:
+                    pass
+
+    meta = GenerationMetadata(
+        positive_prompt=positive_prompt,
+        negative_prompt=negative_prompt,
+        seed=resolved_seed,
+        sampler=sampler,
+        scheduler=scheduler,
+        steps=int(cfg_dict["steps"]) if cfg_dict.get("steps") is not None else None,
+        cfg_scale=float(cfg_dict.get("cfg_scale", cfg_dict.get("cfg", cfg_dict.get("scale"))))
+        if any(k in cfg_dict for k in ("cfg_scale", "cfg", "scale"))
+        else None,
+        width=int(width) if width is not None else None,
+        height=int(height) if height is not None else None,
+        model=model,
+        provider=key,
+        source_format=f"{key} Generation Metadata",
+    )
+    return img_bytes, meta

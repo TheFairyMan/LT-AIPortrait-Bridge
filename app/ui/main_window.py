@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QSize, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QPixmap
+from PySide6.QtCore import QRegularExpression, QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QPixmap, QRegularExpressionValidator
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -29,8 +30,10 @@ from PySide6.QtWidgets import (
 )
 
 from app.config_store import ConfigStore, DEFAULT_BASE_PROMPT
+from app.image_backends import get_provider_capabilities
 from app.lt_enums import femininity_descriptor, format_gender_identity, format_subspecies
 from app.models import CharacterRecord, ParsedSave, SaveFileInfo
+from app.png_metadata import read_image_metadata
 from app.portrait_manager import (
     delete_single_portrait,
     list_character_portraits,
@@ -43,6 +46,7 @@ from app.prompt_builder import (
     build_llm_messages,
 )
 from app.save_parser import infer_game_folder_from_save, scan_save_files
+from app.ui.png_info_dialog import PngInfoDialog
 from app.ui.prompt_review_dialog import PromptReviewDialog
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.workers import ImageGenWorker, LlmRefineWorker, SaveParseWorker
@@ -67,6 +71,9 @@ class MainWindow(QMainWindow):
         self._llm_worker: Optional[LlmRefineWorker] = None
         self._img_worker: Optional[ImageGenWorker] = None
         self._last_prompt_source = "Direct"
+        self._last_gen_positive = ""
+        self._last_gen_negative = ""
+        self._last_gen_overrides: Dict[str, Any] = {}
 
         self._build_ui()
         self._load_controls_from_config()
@@ -230,10 +237,35 @@ class MainWindow(QMainWindow):
         gal_group = QGroupBox("Character Portrait Gallery")
         gg = QVBoxLayout(gal_group)
 
+        # Header row: folder path on left, compact numeric Seed Override + Reuse Seed button on top-right
+        gal_top_row = QHBoxLayout()
+        gal_top_row.setSpacing(6)
         self.folder_label = QLabel("Folder: —")
         self.folder_label.setObjectName("mutedLabel")
         self.folder_label.setWordWrap(True)
-        gg.addWidget(self.folder_label)
+
+        self.seed_override_edit = QLineEdit()
+        self.seed_override_edit.setPlaceholderText("seed override")
+        self.seed_override_edit.setValidator(
+            QRegularExpressionValidator(QRegularExpression(r"^\d*$"), self)
+        )
+        self.seed_override_edit.setFixedWidth(122)
+        self.seed_override_edit.setToolTip(
+            "Seed override — takes priority over the configured generation seed for the next image "
+            "whenever this field is not empty. Leave empty to use your Settings seed."
+        )
+
+        self.reuse_seed_btn = QPushButton("↻")
+        self.reuse_seed_btn.setFixedSize(30, 28)
+        self.reuse_seed_btn.setStyleSheet(
+            "QPushButton { padding: 0px; font-size: 16px; font-weight: bold; }"
+        )
+        self.reuse_seed_btn.setToolTip("Reuse Seed from selected picture.")
+
+        gal_top_row.addWidget(self.folder_label, stretch=1)
+        gal_top_row.addWidget(self.seed_override_edit)
+        gal_top_row.addWidget(self.reuse_seed_btn)
+        gg.addLayout(gal_top_row)
 
         self.preview_label = QLabel("No portrait selected")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -255,12 +287,16 @@ class MainWindow(QMainWindow):
         g_btns = QHBoxLayout()
         self.open_folder_btn = QPushButton("Open Folder")
         self.refresh_gal_btn = QPushButton("Refresh")
+        self.png_info_btn = QPushButton("PNG Info")
+        self.png_info_btn.setToolTip("View saved prompt, seed, and generation parameters from the selected image.")
         self.delete_img_btn = QPushButton("Delete Image")
         self.delete_img_btn.setObjectName("dangerButton")
         self.delete_img_btn.setEnabled(False)
+        self.png_info_btn.setEnabled(False)
         self.open_folder_btn.setEnabled(False)
         g_btns.addWidget(self.open_folder_btn)
         g_btns.addWidget(self.refresh_gal_btn)
+        g_btns.addWidget(self.png_info_btn)
         g_btns.addStretch()
         g_btns.addWidget(self.delete_img_btn)
         gg.addLayout(g_btns)
@@ -296,6 +332,8 @@ class MainWindow(QMainWindow):
         self.gallery_list.currentRowChanged.connect(self._on_gallery_item_selected)
         self.open_folder_btn.clicked.connect(self._open_portrait_folder)
         self.refresh_gal_btn.clicked.connect(self._refresh_gallery)
+        self.png_info_btn.clicked.connect(self._show_selected_png_info)
+        self.reuse_seed_btn.clicked.connect(self._reuse_seed_from_selected_image)
         self.delete_img_btn.clicked.connect(self._delete_selected_image)
 
         self.statusBar().showMessage("Ready. Select a Lilith's Throne game/save folder or open a save XML file.")
@@ -386,11 +424,18 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self) -> None:
         self._persist_quick_controls()
+        prev_offset = self.config.get_age_offset()
+        prev_include_player = bool(self.config.data.get("include_player", True))
         dlg = SettingsDialog(self.config, self)
         if dlg.exec() == SettingsDialog.DialogCode.Accepted:
             self._load_controls_from_config()
             if self._parsed_save:
-                self._refresh_gallery()
+                offset_changed = self.config.get_age_offset() != prev_offset
+                player_changed = bool(self.config.data.get("include_player", True)) != prev_include_player
+                if (offset_changed or player_changed) and self._parsed_save.save_path.exists():
+                    self._load_save_file(self._parsed_save.save_path)
+                else:
+                    self._refresh_gallery()
             self.statusBar().showMessage("Settings saved.")
 
     # ------------------------------------------------------------------
@@ -405,6 +450,22 @@ class MainWindow(QMainWindow):
         elif last_save and Path(last_save).exists():
             self._load_save_file(Path(last_save))
 
+    def _maybe_auto_init_age_offset(self, game_folder: str | Path) -> bool:
+        """Auto-fetch <minAge> on first game folder selection only (never on startup).
+
+        Returns True if age_offset changed from its previous value.
+        """
+        prev = self.config.get_age_offset()
+        result = self.config.initialize_age_offset_from_game_folder(game_folder)
+        if result is None:
+            return False
+        self.config.save()
+        if result.status == "found" and result.min_age is not None:
+            self.statusBar().showMessage(
+                f"Auto-detected Age Offset = {result.min_age} from data/properties.xml."
+            )
+        return self.config.get_age_offset() != prev
+
     def _choose_save_or_game_folder(self) -> None:
         start = self.config.data.get("save_folder") or self.config.data.get("game_folder") or ""
         chosen = QFileDialog.getExistingDirectory(
@@ -413,14 +474,19 @@ class MainWindow(QMainWindow):
         if not chosen:
             return
         folder = Path(chosen)
+        resolved_game_root: Optional[Path] = None
         if (folder / "data" / "saves").is_dir():
             self.config.data["game_folder"] = str(folder)
             self.config.data["save_folder"] = str(folder / "data" / "saves")
+            resolved_game_root = folder
         else:
             self.config.data["save_folder"] = str(folder)
             inferred = infer_game_folder_from_save(folder / "dummy.xml")
             if inferred:
                 self.config.data["game_folder"] = str(inferred)
+                resolved_game_root = inferred
+        if resolved_game_root:
+            self._maybe_auto_init_age_offset(resolved_game_root)
         self.config.save()
         self._scan_configured_folder()
 
@@ -458,6 +524,7 @@ class MainWindow(QMainWindow):
         inferred = infer_game_folder_from_save(path)
         if inferred and not self.config.data.get("game_folder"):
             self.config.data["game_folder"] = str(inferred)
+            self._maybe_auto_init_age_offset(inferred)
         self.config.data["last_save_file"] = str(path)
         self.config.save()
 
@@ -489,7 +556,13 @@ class MainWindow(QMainWindow):
         self.generate_btn.setEnabled(False)
 
         include_player = bool(self.config.data.get("include_player", True))
-        self._parse_worker = SaveParseWorker(save_path, include_player=include_player, parent=self)
+        age_offset = self.config.get_age_offset()
+        self._parse_worker = SaveParseWorker(
+            save_path,
+            include_player=include_player,
+            age_offset=age_offset,
+            parent=self,
+        )
         self._parse_worker.finished_save.connect(self._on_save_parsed)
         self._parse_worker.failed.connect(self._on_save_parse_failed)
         self._parse_worker.start()
@@ -499,7 +572,11 @@ class MainWindow(QMainWindow):
         inferred = infer_game_folder_from_save(parsed.save_path)
         if inferred:
             self.config.data["game_folder"] = str(inferred)
+            changed = self._maybe_auto_init_age_offset(inferred)
             self.config.save()
+            if changed:
+                self._load_save_file(parsed.save_path)
+                return
 
         gid_display = parsed.game_id or "default"
         ver_display = f" (v{parsed.game_version})" if parsed.game_version else ""
@@ -523,6 +600,7 @@ class MainWindow(QMainWindow):
             self.char_list.clear()
             self._filtered_chars = []
             return
+        prev_char_id = self._selected_char.char_id if self._selected_char is not None else None
         query = self.search_edit.text().strip().lower()
         chars = self._parsed_save.characters
         if query:
@@ -542,13 +620,23 @@ class MainWindow(QMainWindow):
             line2 = f"{species} | {gender} ({fem}) | {len(c.equipped_clothing)} item(s)"
             item = QListWidgetItem(f"{line1}\n{line2}")
             self.char_list.addItem(item)
-        self.char_list.blockSignals(False)
 
         self.char_count_label.setText(f"Showing {len(filtered)} of {len(chars)} character(s)")
         if filtered:
-            self.char_list.setCurrentRow(0)
-            self._on_character_selected(0)
+            keep_row = -1
+            if prev_char_id is not None:
+                for idx, c in enumerate(filtered):
+                    if c.char_id == prev_char_id:
+                        keep_row = idx
+                        break
+            target_row = keep_row if keep_row >= 0 else 0
+            self.char_list.setCurrentRow(target_row)
+            self.char_list.blockSignals(False)
+            # Only refresh details/gallery if selection actually changed (or refreshed save object)
+            if keep_row < 0 or self._selected_char is not filtered[target_row]:
+                self._on_character_selected(target_row)
         else:
+            self.char_list.blockSignals(False)
             self._selected_char = None
             self.details_text.clear()
             self.generate_btn.setEnabled(False)
@@ -593,6 +681,7 @@ class MainWindow(QMainWindow):
         self.preview_label.setPixmap(QPixmap())
         self.preview_label.setText("No portrait selected")
         self.delete_img_btn.setEnabled(False)
+        self.png_info_btn.setEnabled(False)
         self.open_folder_btn.setEnabled(False)
 
         if not self._selected_char or not self._parsed_save:
@@ -635,6 +724,7 @@ class MainWindow(QMainWindow):
             self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText("No portrait selected")
             self.delete_img_btn.setEnabled(False)
+            self.png_info_btn.setEnabled(False)
             return
         img_path = self._gallery_files[row]
         pix = QPixmap(str(img_path))
@@ -649,6 +739,71 @@ class MainWindow(QMainWindow):
             )
             self.preview_label.setPixmap(scaled)
         self.delete_img_btn.setEnabled(True)
+        self.png_info_btn.setEnabled(True)
+
+    def _selected_gallery_image_path(self) -> Optional[Path]:
+        row = self.gallery_list.currentRow()
+        if 0 <= row < len(self._gallery_files):
+            return self._gallery_files[row]
+        return None
+
+    def _show_selected_png_info(self) -> None:
+        img_path = self._selected_gallery_image_path()
+        if img_path is None:
+            QMessageBox.warning(self, "PNG Info", "No portrait image is currently selected.")
+            return
+        meta = read_image_metadata(img_path)
+        if meta is None:
+            QMessageBox.warning(
+                self,
+                "No Metadata Found",
+                f"No generation metadata was found in '{img_path.name}'.\n\n"
+                "The image may have been saved without PNG/EXIF metadata or uses an image format "
+                "that does not contain generation parameters.",
+            )
+            return
+
+        dlg = PngInfoDialog(img_path, meta, parent=self)
+        dlg.exec()
+        if dlg.result_action == PngInfoDialog.ACTION_RETRY_GENERATION:
+            self._last_prompt_source = f"PNG Info ({img_path.name})"
+            overrides: Dict[str, Any] = {}
+            if meta.seed is not None:
+                overrides["seed"] = meta.seed
+            if meta.sampler:
+                overrides["sampler"] = meta.sampler
+            if meta.scheduler:
+                overrides["scheduler"] = meta.scheduler
+            if meta.steps is not None:
+                overrides["steps"] = meta.steps
+            if meta.cfg_scale is not None:
+                overrides["cfg"] = meta.cfg_scale
+            if meta.width and meta.height:
+                overrides["width"] = meta.width
+                overrides["height"] = meta.height
+            self._show_prompt_review(
+                positive_prompt=meta.positive_prompt,
+                negative_prompt=meta.negative_prompt,
+                param_overrides=overrides,
+            )
+
+    def _reuse_seed_from_selected_image(self) -> None:
+        img_path = self._selected_gallery_image_path()
+        if img_path is None:
+            QApplication.beep()
+            self.statusBar().showMessage("No portrait selected — cannot reuse seed.")
+            return
+        meta = read_image_metadata(img_path)
+        if meta is None or meta.seed is None:
+            QApplication.beep()
+            self.statusBar().showMessage(
+                f"No seed metadata found in '{img_path.name}'."
+            )
+            return
+        self.seed_override_edit.setText(str(meta.seed))
+        self.statusBar().showMessage(
+            f"Seed override set to {meta.seed} from '{img_path.name}'."
+        )
 
     def _open_portrait_folder(self) -> None:
         if self._active_portrait_dir and self._active_portrait_dir.exists():
@@ -761,7 +916,108 @@ class MainWindow(QMainWindow):
             "You can turn off 'Use Local LLM' to use the direct code prompt builder instead.",
         )
 
-    def _show_prompt_review(self, positive_prompt: str) -> None:
+    def _current_generation_params(
+        self,
+        param_overrides: Optional[Dict[str, Any]] = None,
+    ) -> tuple[str, Dict[str, bool], Dict[str, Any]]:
+        """Build (provider_label, capabilities, initial_params) for PromptReviewDialog."""
+        img_cfg = self.config.data.get("image_backend", {})
+        provider = str(img_cfg.get("provider", "comfyui")).lower()
+        backend_cfg = dict(img_cfg.get(provider, img_cfg.get("comfyui", {})))
+        caps = get_provider_capabilities(provider)
+        provider_labels = {
+            "comfyui": "ComfyUI",
+            "a1111": "A1111 / Forge-neo",
+            "aihorde": "AI Horde",
+            "novelai": "NovelAI",
+            "openai_images": "OpenAI Images",
+            "gemini_imagen": "Google Imagen",
+        }
+
+        width = backend_cfg.get("width", 832)
+        height = backend_cfg.get("height", 1216)
+        if provider == "openai_images" and isinstance(backend_cfg.get("size"), str) and "x" in backend_cfg["size"].lower():
+            parts = backend_cfg["size"].lower().split("x", 1)
+            try:
+                width, height = int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+
+        cfg_raw = backend_cfg.get("cfg_scale", backend_cfg.get("cfg", backend_cfg.get("scale", 6.5)))
+        params: Dict[str, Any] = {
+            "seed": backend_cfg.get("seed", -1),
+            "sampler": str(backend_cfg.get("sampler_name") or backend_cfg.get("sampler") or "").strip(),
+            "scheduler": str(backend_cfg.get("scheduler", "") or "").strip(),
+            "steps": int(backend_cfg.get("steps") or 24),
+            "cfg": float(cfg_raw if cfg_raw is not None else 6.5),
+            "width": int(width or 832),
+            "height": int(height or 1216),
+        }
+
+        # Main-window Seed Override field takes priority over backend settings when non-empty
+        override_seed_txt = self.seed_override_edit.text().strip()
+        if override_seed_txt.isdigit() and caps.get("seed", False):
+            params["seed"] = int(override_seed_txt)
+
+        # Explicit overrides (e.g., PNG Info Retry or Generation Failure Retry) take top priority
+        if param_overrides:
+            for k, v in param_overrides.items():
+                if v is not None and v != "":
+                    params[k] = v
+
+        return provider_labels.get(provider, provider), caps, params
+
+    @staticmethod
+    def _apply_generation_overrides(
+        provider: str,
+        backend_cfg: Dict[str, Any],
+        overrides: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Apply per-generation PromptReview overrides onto a copy of backend_cfg."""
+        cfg = dict(backend_cfg)
+        if not overrides:
+            return cfg
+        prov = (provider or "comfyui").lower()
+        if "seed" in overrides and overrides["seed"] is not None:
+            if prov == "aihorde":
+                cfg["seed"] = "" if int(overrides["seed"]) < 0 else str(int(overrides["seed"]))
+            else:
+                cfg["seed"] = int(overrides["seed"])
+        if "sampler" in overrides and str(overrides["sampler"]).strip():
+            samp = str(overrides["sampler"]).strip()
+            if prov == "novelai":
+                cfg["sampler"] = samp
+            else:
+                cfg["sampler_name"] = samp
+        if "scheduler" in overrides:
+            sched = str(overrides["scheduler"]).strip()
+            if sched or prov == "a1111":
+                cfg["scheduler"] = sched
+        if "steps" in overrides and overrides["steps"] is not None:
+            cfg["steps"] = int(overrides["steps"])
+        if "cfg" in overrides and overrides["cfg"] is not None:
+            cfg_val = float(overrides["cfg"])
+            if prov == "comfyui":
+                cfg["cfg"] = cfg_val
+            elif prov == "novelai":
+                cfg["scale"] = cfg_val
+            else:
+                cfg["cfg_scale"] = cfg_val
+        if "width" in overrides and "height" in overrides:
+            w, h = int(overrides["width"]), int(overrides["height"])
+            if prov == "openai_images":
+                cfg["size"] = f"{w}x{h}"
+            else:
+                cfg["width"] = w
+                cfg["height"] = h
+        return cfg
+
+    def _show_prompt_review(
+        self,
+        positive_prompt: str,
+        negative_prompt: Optional[str] = None,
+        param_overrides: Optional[Dict[str, Any]] = None,
+    ) -> None:
         if not self._selected_char:
             return
         prompt_cfg = self.config.data.get("prompt", {})
@@ -774,15 +1030,24 @@ class MainWindow(QMainWindow):
             if qa
             else "Quality & Art Style is blank — fallback instruction asked the LLM to include quality/style tags."
         )
+        neg_val = (
+            negative_prompt
+            if negative_prompt is not None
+            else str(prompt_cfg.get("negative_prompt", ""))
+        )
+        provider_label, caps, gen_params = self._current_generation_params(param_overrides)
 
         dlg = PromptReviewDialog(
             character_label=f"{self._selected_char.display_name} ({self._selected_char.char_id})",
             positive_prompt=positive_prompt,
-            negative_prompt=str(prompt_cfg.get("negative_prompt", "")),
+            negative_prompt=neg_val,
             source_label=self._last_prompt_source,
             style_label=style.name,
             clothing_label=clothing_label,
             quality_note=quality_note,
+            provider_label=provider_label,
+            provider_capabilities=caps,
+            gen_params=gen_params,
             parent=self,
         )
         dlg.exec()
@@ -791,13 +1056,25 @@ class MainWindow(QMainWindow):
             self._start_prompt_workflow()
             return
         if dlg.result_action == PromptReviewDialog.ACTION_ACCEPT:
-            self._start_image_generation(dlg.positive_prompt, dlg.negative_prompt)
+            self._start_image_generation(
+                dlg.positive_prompt,
+                dlg.negative_prompt,
+                generation_overrides=dlg.generation_overrides,
+            )
             return
         self.statusBar().showMessage("Prompt review cancelled — no image generated.")
 
-    def _start_image_generation(self, positive_prompt: str, negative_prompt: str) -> None:
+    def _start_image_generation(
+        self,
+        positive_prompt: str,
+        negative_prompt: str,
+        generation_overrides: Optional[Dict[str, Any]] = None,
+    ) -> None:
         if not self._selected_char or not self._parsed_save:
             return
+        self._last_gen_positive = positive_prompt
+        self._last_gen_negative = negative_prompt
+        self._last_gen_overrides = dict(generation_overrides or {})
         game_root = self._current_game_root()
         if not game_root:
             QMessageBox.warning(
@@ -810,7 +1087,8 @@ class MainWindow(QMainWindow):
 
         img_cfg = self.config.data.get("image_backend", {})
         provider = str(img_cfg.get("provider", "comfyui")).lower()
-        backend_cfg = dict(img_cfg.get(provider, img_cfg.get("comfyui", {})))
+        base_backend_cfg = dict(img_cfg.get(provider, img_cfg.get("comfyui", {})))
+        backend_cfg = self._apply_generation_overrides(provider, base_backend_cfg, generation_overrides)
         loras = self.config.get_loras() if provider == "a1111" else []
 
         self.generate_btn.setEnabled(False)
@@ -840,4 +1118,20 @@ class MainWindow(QMainWindow):
     def _on_image_failed(self, err: str) -> None:
         self.generate_btn.setEnabled(self._selected_char is not None)
         self.statusBar().showMessage(f"Image generation failed: {err}")
-        QMessageBox.critical(self, "Image Generation Error", err)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle("Image Generation Error")
+        box.setText(f"Image generation failed:\n\n{err}")
+        box.setInformativeText(
+            "Click Retry to reopen 'Review Portrait Prompt' with your prompt intact so you can resend or copy it."
+        )
+        retry_btn = box.addButton("Retry", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.setDefaultButton(retry_btn)
+        box.exec()
+        if box.clickedButton() is retry_btn and self._selected_char is not None:
+            self._show_prompt_review(
+                self._last_gen_positive,
+                negative_prompt=self._last_gen_negative,
+                param_overrides=self._last_gen_overrides,
+            )

@@ -200,6 +200,8 @@ def humanize_colour(raw: str) -> str:
 
     text = text.replace("_", " ")
     text = re.sub(r"\s+", " ", text).strip().lower()
+    if text.startswith("the ") and len(text) > 4:
+        text = text[4:].strip()
     if text in {"none", "null", "transparent"}:
         return ""
 
@@ -538,6 +540,125 @@ def hair_length_descriptor(cm: int) -> str:
     return "floor-length"
 
 
+# ---------------------------------------------------------------------------
+# Modular Hair / Covering Pattern Tables (aligned with CoveringPattern.java)
+# Kept cleanly modular so a future Prompt Builder Editor can customize entries.
+# ---------------------------------------------------------------------------
+
+SINGLE_COLOUR_PATTERNS = {"", "NONE", "FLUID", "FRECKLED_FACE"}
+
+MULTI_COLOUR_PATTERNS = {
+    "HIGHLIGHTS",
+    "STRIPED",
+    "SPOTTED",
+    "MOTTLED",
+    "MARKED",
+    "FRECKLED",
+    "OMBRE",
+}
+
+HAIR_PATTERN_DISPLAY_NAMES: Dict[str, str] = {
+    "HIGHLIGHTS": "highlighted",
+    "STRIPED": "striped",
+    "MOTTLED": "mottled",
+    "SPOTTED": "spotted",
+    "MARKED": "marked",
+    "OMBRE": "ombre",
+    "FRECKLED": "freckled",
+}
+
+# Modular tag templates for multi-coloured hair patterns ({color} = secondary hair colour).
+HAIR_PATTERN_TAG_TEMPLATES: Dict[str, List[str]] = {
+    "HIGHLIGHTS": ["{color} highlights"],
+    "STRIPED": ["{color} striped hair"],
+    "MOTTLED": ["{color} patchy hair", "dappled {color} hair"],
+    "SPOTTED": ["{color} spotted hair"],
+    "MARKED": ["two-tone hair", "{color} colored inner hair"],
+    "OMBRE": ["two-tone hair", "gradient hair", "{color} colored tips"],
+    "FRECKLED": ["{color} speckled hair"],
+}
+
+# Modular natural-English templates for multi-coloured hair patterns.
+HAIR_PATTERN_NATURAL_TEMPLATES: Dict[str, str] = {
+    "HIGHLIGHTS": "{color} highlights",
+    "STRIPED": "{color} stripes",
+    "MOTTLED": "{color} patchy dappled patterning",
+    "SPOTTED": "{color} spots",
+    "MARKED": "two-tone {color} inner hair markings",
+    "OMBRE": "a two-tone gradient fading into {color} tips",
+    "FRECKLED": "{color} speckles",
+}
+
+# Modular hair-style tag overrides (maps LT HairStyle enum -> clean image-gen tag).
+HAIR_STYLE_TAG_OVERRIDES: Dict[str, str] = {
+    "NONE": "",
+    "PIXIE": "pixie cut",
+    "BOB_CUT": "bob cut",
+    "HIME_CUT": "hime cut",
+    "CHONMAGE": "topknot",
+    "TWIN_TAILS": "twintails",
+    "TWIN_BRAIDS": "twin braids",
+    "PONYTAIL": "ponytail",
+    "SIDE_PONYTAIL": "side ponytail",
+    "HIGH_PONYTAIL": "high ponytail",
+    "LOW_PONYTAIL": "low ponytail",
+}
+
+
+def covering_uses_second_colour(pattern: str) -> bool:
+    """Return True if a CoveringPattern activates c2 (aligned with CoveringPattern.java)."""
+    key = (pattern or "").strip().upper()
+    if key in MULTI_COLOUR_PATTERNS:
+        return True
+    if key.endswith("_HETEROCHROMATIC"):
+        return True
+    return False
+
+
+def format_hair_style_tag(raw_style: str) -> str:
+    """Format LT HairStyle enum into a clean tag (e.g. 'PIXIE' -> 'pixie cut')."""
+    key = (raw_style or "").strip().upper()
+    if not key or key == "NONE":
+        return ""
+    if key in HAIR_STYLE_TAG_OVERRIDES:
+        return HAIR_STYLE_TAG_OVERRIDES[key]
+    return humanize_token(raw_style)
+
+
+def format_hair_pattern_display(pattern: str) -> str:
+    """Return human-readable in-game hair pattern label ('' for plain/NONE)."""
+    key = (pattern or "").strip().upper()
+    if key in SINGLE_COLOUR_PATTERNS:
+        return ""
+    return HAIR_PATTERN_DISPLAY_NAMES.get(key, humanize_token(key))
+
+
+def format_hair_pattern_tags(pattern: str, secondary_colour: str) -> List[str]:
+    """Render modular Direct-Mode tags for a multi-colour hair pattern."""
+    key = (pattern or "").strip().upper()
+    col = (secondary_colour or "").strip().lower()
+    if not col or key in SINGLE_COLOUR_PATTERNS:
+        return []
+    templates = HAIR_PATTERN_TAG_TEMPLATES.get(key)
+    if templates:
+        return [tpl.format(color=col) for tpl in templates]
+    pat_name = format_hair_pattern_display(key)
+    return [f"{col} {pat_name} hair".strip()] if pat_name else [f"{col} highlights"]
+
+
+def format_hair_pattern_natural(pattern: str, secondary_colour: str) -> str:
+    """Render modular Natural-English phrasing for a multi-colour hair pattern."""
+    key = (pattern or "").strip().upper()
+    col = (secondary_colour or "").strip().lower()
+    if not col or key in SINGLE_COLOUR_PATTERNS:
+        return ""
+    tpl = HAIR_PATTERN_NATURAL_TEMPLATES.get(key)
+    if tpl:
+        return tpl.format(color=col)
+    pat_name = format_hair_pattern_display(key)
+    return f"{col} {pat_name} pattern".strip() if pat_name else f"{col} highlights"
+
+
 def lip_size_descriptor(value: int) -> str:
     """Map LT lipSize (0..7) to LipSize enum wording."""
     labels = {
@@ -570,6 +691,70 @@ def wing_size_descriptor(value: int) -> str:
     """Map LT wing size (0..4) to WingSize enum wording."""
     labels = {0: "tiny", 1: "small", 2: "average-sized", 3: "large", 4: "huge"}
     return labels.get(max(0, min(4, value)), "medium")
+
+
+def tail_girth_descriptor(value: int) -> str:
+    """Map LT tail girth (0..7, PenetrationGirth.java) to clear visual thickness wording."""
+    labels = {
+        0: "very thin",
+        1: "thin, slender",
+        2: "slender",
+        3: "",  # PenetrationGirth.THREE_AVERAGE — omit redundant 'average' in direct tags
+        4: "thick",
+        5: "very thick",
+        6: "heavy, thick",
+        7: "massive, thick",
+    }
+    return labels.get(max(0, min(7, value)), "")
+
+
+def tail_length_descriptor(length_ratio: float) -> str:
+    """Map LT tail lengthAsPercentageOfHeight (0.05..2.5, Tail.java) to relative length wording."""
+    if length_ratio <= 0.0:
+        return ""
+    if length_ratio < 0.12:
+        return "very short, stubby"
+    if length_ratio < 0.25:
+        return "short"
+    if length_ratio < 0.45:
+        return "medium-length"
+    if length_ratio < 0.75:
+        return "long"
+    if length_ratio < 1.15:
+        return "very long"
+    return "extremely long"
+
+
+def format_tail_description(
+    tail_species: str,
+    tail_count: int = 1,
+    tail_colour: str = "",
+    tail_length_ratio: float = 0.0,
+    tail_girth: int = 3,
+    height_cm: int = 165,
+    include_refs: bool = False,
+) -> str:
+    """Build concise tail description with optional trailing `(ref: ...)` length/girth cues."""
+    len_desc = tail_length_descriptor(tail_length_ratio)
+    girth_desc = tail_girth_descriptor(tail_girth)
+    noun = "tails" if tail_count > 1 else "tail"
+    count_txt = str(tail_count) if tail_count > 1 else ""
+
+    bits = [b for b in (count_txt, len_desc, girth_desc, tail_colour, tail_species, noun) if b]
+    desc = " ".join(bits)
+
+    if include_refs and (tail_length_ratio > 0.0 or tail_girth >= 0):
+        ref_parts: List[str] = []
+        if tail_length_ratio > 0.0:
+            approx_cm = max(1, int(round(height_cm * tail_length_ratio)))
+            pct = int(round(tail_length_ratio * 100))
+            ref_parts.append(f"length ~{approx_cm} cm / {pct}% height")
+        girth_raw = penis_girth_descriptor(tail_girth)
+        if girth_raw:
+            ref_parts.append(f"girth: {girth_raw}")
+        if ref_parts:
+            desc = f"{desc} (ref: {', '.join(ref_parts)})"
+    return desc
 
 
 def facial_hair_descriptor(raw: str) -> str:

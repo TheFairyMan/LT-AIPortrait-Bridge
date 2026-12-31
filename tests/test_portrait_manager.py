@@ -80,10 +80,14 @@ class TestPortraitManager(unittest.TestCase):
     def test_lora_prompt_injection(self) -> None:
         loras = [
             LoraEntry(name="my_style", weight=0.75, enabled=True),
+            LoraEntry(name="second_lora", weight=1.0, enabled=True),
             LoraEntry(name="disabled_one", weight=1.0, enabled=False),
         ]
         result = apply_loras_to_prompt("1girl, portrait", loras)
-        self.assertIn("<lora:my_style:0.75>", result)
+        self.assertEqual(
+            result,
+            "1girl, portrait, <lora:my_style:0.75>, <lora:second_lora:1.00>",
+        )
         self.assertNotIn("disabled_one", result)
 
 

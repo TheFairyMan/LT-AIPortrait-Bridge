@@ -138,6 +138,7 @@ class TestCustomStylePrefillAndLauncher(unittest.TestCase):
     def test_main_window_title_rebranded(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
+        from app.models import CharacterRecord, ParsedSave
         from app.ui.main_window import MainWindow
 
         _app = QApplication.instance() or QApplication([])
@@ -145,6 +146,57 @@ class TestCustomStylePrefillAndLauncher(unittest.TestCase):
             store = ConfigStore(settings_path=Path(tmp) / "settings.json")
             win = MainWindow(store)
             self.assertIn("LT-AIPortrait-Bridge", win.windowTitle())
+
+            # Search filter preserves active selection while character still matches
+            c1 = CharacterRecord(char_id="1,Alice", source_tag="NPC", name_feminine="Alice")
+            c2 = CharacterRecord(char_id="2,Bob", source_tag="NPC", name_masculine="Bob", femininity=20)
+            c3 = CharacterRecord(char_id="3,Bobby", source_tag="NPC", name_masculine="Bobby", femininity=20)
+            win._parsed_save = ParsedSave(
+                save_path=Path(tmp) / "save.xml",
+                game_id="1",
+                game_version="0.4.11.9",
+                characters=[c1, c2, c3],
+            )
+            win._apply_character_filter()
+            # Select Bobby (row 2)
+            win.char_list.setCurrentRow(2)
+            win._on_character_selected(2)
+            self.assertEqual(win._selected_char.char_id, "3,Bobby")
+
+            # Typing 'bob' keeps Bobby selected (does NOT jump to Bob at row 0)
+            win.search_edit.setText("bob")
+            self.assertEqual(win._selected_char.char_id, "3,Bobby")
+
+            # Clearing search STILL keeps Bobby selected
+            win.search_edit.setText("")
+            self.assertEqual(win._selected_char.char_id, "3,Bobby")
+
+            # Searching for 'alice' drops Bobby from list -> falls back cleanly to Alice
+            win.search_edit.setText("alice")
+            self.assertEqual(win._selected_char.char_id, "1,Alice")
+
+            # Image generation failure dialog Retry button reopens PromptReviewDialog with exact prompt
+            win._last_gen_positive = "refined portrait prompt"
+            win._last_gen_negative = "bad anatomy"
+            with patch("app.ui.main_window.QMessageBox") as mock_mb_cls, patch.object(
+                win, "_show_prompt_review"
+            ) as mock_review:
+                retry_sentinel = object()
+                mock_box = MagicMock()
+                mock_box.addButton.side_effect = [retry_sentinel, MagicMock()]
+                mock_box.clickedButton.return_value = retry_sentinel
+                mock_mb_cls.return_value = mock_box
+                mock_mb_cls.Icon.Critical = 3
+                mock_mb_cls.ButtonRole.AcceptRole = 0
+                mock_mb_cls.StandardButton.Close = 0x00200000
+
+                win._on_image_failed("Connection refused")
+                mock_review.assert_called_once_with(
+                    "refined portrait prompt",
+                    negative_prompt="bad anatomy",
+                    param_overrides={},
+                )
+
             win.close()
 
     def test_add_custom_style_prefills_default_instruction_and_disclaimer(self) -> None:

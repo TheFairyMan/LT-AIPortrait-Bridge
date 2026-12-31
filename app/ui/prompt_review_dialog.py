@@ -1,21 +1,35 @@
 """Mandatory prompt review dialog shown before every image generation call.
 
-Provides explicit Accept, Edit, Retry, and Cancel actions as required.
+Provides explicit Accept, Edit, Retry, and Cancel actions as required, plus an
+editable Generation Parameters section (Seed, Sampler, Scheduler, Width × Height)
+adapted to the currently active image backend.
 """
 from __future__ import annotations
 
+from typing import Any, Dict, Optional
+
+from PySide6.QtCore import QRegularExpression
+from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
+    QDoubleSpinBox,
+    QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
 )
 
+from app.image_backends import DEFAULT_A1111_SCHEDULERS
+
 
 class PromptReviewDialog(QDialog):
-    """Modal dialog displaying the generated prompt for user approval before rendering."""
+    """Modal dialog displaying the generated prompt & parameters for user approval before rendering."""
 
     ACTION_CANCEL = 0
     ACTION_ACCEPT = 1
@@ -30,13 +44,23 @@ class PromptReviewDialog(QDialog):
         style_label: str,
         clothing_label: str,
         quality_note: str,
+        provider_label: str = "",
+        provider_capabilities: Optional[Dict[str, bool]] = None,
+        gen_params: Optional[Dict[str, Any]] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Review Portrait Prompt — {character_label}")
-        self.resize(760, 520)
+        self.setSizeGripEnabled(True)
+        self.resize(780, 620)
         self.result_action = self.ACTION_CANCEL
         self._is_editing = False
+        self._caps = dict(
+            provider_capabilities
+            if provider_capabilities is not None
+            else {"seed": True, "sampler": True, "scheduler": True, "steps": True, "cfg": True, "size": True}
+        )
+        params = dict(gen_params or {})
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -61,7 +85,7 @@ class PromptReviewDialog(QDialog):
 
         self.pos_edit = QPlainTextEdit(positive_prompt)
         self.pos_edit.setReadOnly(True)
-        self.pos_edit.setMinimumHeight(190)
+        self.pos_edit.setMinimumHeight(165)
         layout.addWidget(self.pos_edit, stretch=1)
 
         neg_label = QLabel("Negative Prompt:")
@@ -69,10 +93,143 @@ class PromptReviewDialog(QDialog):
 
         self.neg_edit = QPlainTextEdit(negative_prompt)
         self.neg_edit.setReadOnly(True)
-        self.neg_edit.setMaximumHeight(95)
+        self.neg_edit.setMaximumHeight(85)
         layout.addWidget(self.neg_edit)
 
-        self.mode_hint = QLabel("Status: Review mode (read-only). Click 'Edit' to modify text before accepting.")
+        # Editable Generation Parameters section (filtered by backend capabilities)
+        group_title = (
+            f"Generation Parameters ({provider_label})"
+            if provider_label
+            else "Generation Parameters"
+        )
+        self.params_group = QGroupBox(group_title)
+        grid = QGridLayout(self.params_group)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+
+        self.seed_edit = QLineEdit()
+        self.seed_edit.setValidator(QRegularExpressionValidator(QRegularExpression(r"^-?\d*$"), self))
+        self.seed_edit.setPlaceholderText("-1 (random)")
+        seed_val = params.get("seed", -1)
+        if seed_val is not None and str(seed_val).strip() != "":
+            self.seed_edit.setText(str(seed_val).strip())
+        self.seed_edit.setToolTip("Numeric seed for this generation (-1 or blank = random).")
+
+        self.sampler_combo = QComboBox()
+        self.sampler_combo.setEditable(True)
+        self.sampler_combo.addItems(
+            [
+                "",
+                "DPM++ 2M Karras",
+                "DPM++ 2M",
+                "DPM++ 2M SDE",
+                "DPM++ SDE",
+                "Euler a",
+                "Euler",
+                "DDIM",
+                "UniPC",
+                "k_euler_a",
+                "k_euler",
+                "dpmpp_2m",
+                "euler_ancestral",
+            ]
+        )
+        self.sampler_combo.setCurrentText(str(params.get("sampler", "") or "").strip())
+
+        self.scheduler_combo = QComboBox()
+        self.scheduler_combo.setEditable(True)
+        self.scheduler_combo.addItem("")
+        self.scheduler_combo.addItems(DEFAULT_A1111_SCHEDULERS)
+        self.scheduler_combo.setCurrentText(str(params.get("scheduler", "") or "").strip())
+
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(64, 4096)
+        self.width_spin.setSingleStep(8)
+        self.width_spin.setValue(int(params.get("width") or 832))
+
+        self.height_spin = QSpinBox()
+        self.height_spin.setRange(64, 4096)
+        self.height_spin.setSingleStep(8)
+        self.height_spin.setValue(int(params.get("height") or 1216))
+
+        self.steps_spin = QSpinBox()
+        self.steps_spin.setRange(1, 200)
+        self.steps_spin.setValue(int(params.get("steps") or 24))
+
+        self.cfg_spin = QDoubleSpinBox()
+        self.cfg_spin.setRange(1.0, 30.0)
+        self.cfg_spin.setSingleStep(0.5)
+        self.cfg_spin.setDecimals(1)
+        self.cfg_spin.setValue(float(params.get("cfg") if params.get("cfg") is not None else 6.5))
+
+        has_any_cap = False
+        row_idx = 0
+        if self._caps.get("seed", False):
+            grid.addWidget(QLabel("Seed:"), row_idx, 0)
+            grid.addWidget(self.seed_edit, row_idx, 1)
+            has_any_cap = True
+        else:
+            self.seed_edit.setVisible(False)
+
+        if self._caps.get("size", False):
+            size_row = QHBoxLayout()
+            size_row.setContentsMargins(0, 0, 0, 0)
+            size_row.addWidget(self.width_spin)
+            size_row.addWidget(QLabel("×"))
+            size_row.addWidget(self.height_spin)
+            grid.addWidget(QLabel("Width × Height:"), row_idx, 2)
+            grid.addLayout(size_row, row_idx, 3)
+            has_any_cap = True
+        else:
+            self.width_spin.setVisible(False)
+            self.height_spin.setVisible(False)
+
+        if has_any_cap:
+            row_idx += 1
+
+        sampler_row_used = False
+        if self._caps.get("sampler", False):
+            grid.addWidget(QLabel("Sampler:"), row_idx, 0)
+            grid.addWidget(self.sampler_combo, row_idx, 1)
+            has_any_cap = True
+            sampler_row_used = True
+        else:
+            self.sampler_combo.setVisible(False)
+
+        if self._caps.get("scheduler", False):
+            grid.addWidget(QLabel("Scheduler:"), row_idx, 2)
+            grid.addWidget(self.scheduler_combo, row_idx, 3)
+            has_any_cap = True
+            sampler_row_used = True
+        else:
+            self.scheduler_combo.setVisible(False)
+
+        if sampler_row_used:
+            row_idx += 1
+
+        if self._caps.get("steps", False):
+            grid.addWidget(QLabel("Steps:"), row_idx, 0)
+            grid.addWidget(self.steps_spin, row_idx, 1)
+            has_any_cap = True
+        else:
+            self.steps_spin.setVisible(False)
+
+        if self._caps.get("cfg", False):
+            grid.addWidget(QLabel("CFG:"), row_idx, 2)
+            grid.addWidget(self.cfg_spin, row_idx, 3)
+            has_any_cap = True
+        else:
+            self.cfg_spin.setVisible(False)
+
+        if has_any_cap:
+            layout.addWidget(self.params_group)
+        else:
+            self.params_group.setVisible(False)
+
+        self.mode_hint = QLabel(
+            "Status: Review mode (prompt read-only; generation parameters above are editable). "
+            "Click 'Edit' to modify prompt text."
+        )
         self.mode_hint.setObjectName("mutedLabel")
         layout.addWidget(self.mode_hint)
 
@@ -129,3 +286,29 @@ class PromptReviewDialog(QDialog):
     @property
     def negative_prompt(self) -> str:
         return self.neg_edit.toPlainText().strip()
+
+    @property
+    def generation_overrides(self) -> Dict[str, Any]:
+        """Return editable generation parameters supported by the current backend."""
+        out: Dict[str, Any] = {}
+        if self._caps.get("seed", False):
+            raw_seed = self.seed_edit.text().strip()
+            if not raw_seed or raw_seed == "-":
+                out["seed"] = -1
+            else:
+                try:
+                    out["seed"] = int(raw_seed)
+                except ValueError:
+                    out["seed"] = -1
+        if self._caps.get("sampler", False):
+            out["sampler"] = self.sampler_combo.currentText().strip()
+        if self._caps.get("scheduler", False):
+            out["scheduler"] = self.scheduler_combo.currentText().strip()
+        if self._caps.get("steps", False):
+            out["steps"] = int(self.steps_spin.value())
+        if self._caps.get("cfg", False):
+            out["cfg"] = float(self.cfg_spin.value())
+        if self._caps.get("size", False):
+            out["width"] = int(self.width_spin.value())
+            out["height"] = int(self.height_spin.value())
+        return out

@@ -352,6 +352,79 @@ class TestSettingsDialogUi(unittest.TestCase):
             dlg.close()
             dlg2.close()
 
+    def test_game_settings_tab_age_offset_fetch_and_one_time_init(self) -> None:
+        from app.ui.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            game_root = tmp_path / "LT_Fork"
+            data_dir = game_root / "data"
+            data_dir.mkdir(parents=True)
+
+            settings_path = tmp_path / "settings.json"
+            store = ConfigStore(settings_path=settings_path)
+            self.assertEqual(store.get_age_offset(), 18)
+            self.assertFalse(store.is_age_offset_initialized())
+
+            dlg = SettingsDialog(store)
+            tab_names = [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())]
+            self.assertIn("Game Settings", tab_names)
+            self.assertEqual(dlg.game_age_offset_spin.value(), 18)
+            self.assertIn("properties.xml", dlg.age_offset_info_label.text())
+
+            # Case 1: properties.xml missing -> red message with manual instructions
+            # Trigger via actual QPushButton.click() so Qt's clicked(bool) signal is exercised!
+            dlg.game_dir_edit.setText(str(game_root))
+            dlg.fetch_min_age_btn.click()
+            self.assertIn("#f87171", dlg.age_offset_status_label.styleSheet())
+            self.assertIn("Could not find data/properties.xml", dlg.age_offset_status_label.text())
+            self.assertIn("birth year", dlg.age_offset_status_label.text().lower())
+
+            # Case 2: properties.xml exists without <minAge> -> distinct red message
+            prop_path = data_dir / "properties.xml"
+            prop_path.write_text("<properties><settings><other value='1'/></settings></properties>", encoding="utf-8")
+            dlg.fetch_min_age_btn.click()
+            self.assertIn("#f87171", dlg.age_offset_status_label.styleSheet())
+            self.assertIn("<minAge> was not found", dlg.age_offset_status_label.text())
+            self.assertIn("birth year", dlg.age_offset_status_label.text().lower())
+
+            # Case 3: properties.xml has <minAge value="3"/> -> green message & spinbox updated
+            prop_path.write_text("<properties><settings><minAge value='3'/></settings></properties>", encoding="utf-8")
+            dlg.fetch_min_age_btn.click()
+            self.assertIn("#4ade80", dlg.age_offset_status_label.styleSheet())
+            self.assertEqual(dlg.game_age_offset_spin.value(), 3)
+            self.assertIn("3", dlg.age_offset_status_label.text())
+
+            # Manual override persists and is NOT reset by initialize_age_offset_from_game_folder
+            dlg.game_age_offset_spin.setValue(5)
+            dlg._on_save()
+            dlg.close()
+
+            reloaded = ConfigStore(settings_path=settings_path)
+            self.assertEqual(reloaded.get_age_offset(), 5)
+            self.assertTrue(reloaded.is_age_offset_initialized())
+            # Calling first-time auto-init again must do nothing (never reset manual value)
+            self.assertIsNone(reloaded.initialize_age_offset_from_game_folder(game_root))
+            self.assertEqual(reloaded.get_age_offset(), 5)
+
+            # Fresh config auto-fetches <minAge value="3"/> once on first game folder load
+            fresh = ConfigStore(settings_path=tmp_path / "fresh_settings.json")
+            res = fresh.initialize_age_offset_from_game_folder(game_root)
+            self.assertIsNotNone(res)
+            self.assertEqual(res.status, "found")
+            self.assertEqual(fresh.get_age_offset(), 3)
+            self.assertTrue(fresh.is_age_offset_initialized())
+
+            # Fresh config without properties.xml defaults to 18 and marks initialized
+            empty_root = tmp_path / "LT_Vanilla"
+            empty_root.mkdir()
+            fresh2 = ConfigStore(settings_path=tmp_path / "fresh2_settings.json")
+            res2 = fresh2.initialize_age_offset_from_game_folder(empty_root)
+            self.assertIsNotNone(res2)
+            self.assertEqual(res2.status, "missing_file")
+            self.assertEqual(fresh2.get_age_offset(), 18)
+            self.assertTrue(fresh2.is_age_offset_initialized())
+
 
 if __name__ == "__main__":
     unittest.main()

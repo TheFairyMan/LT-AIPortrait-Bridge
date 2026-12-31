@@ -24,12 +24,18 @@ from app.lt_enums import (
     body_size_descriptor,
     bust_size_descriptor,
     clitoris_size_descriptor,
+    covering_uses_second_colour,
     facial_hair_descriptor,
     femininity_descriptor,
     format_displacement_list,
     format_gender_identity,
+    format_hair_pattern_display,
+    format_hair_pattern_natural,
+    format_hair_pattern_tags,
+    format_hair_style_tag,
     format_hip_description,
     format_subspecies,
+    format_tail_description,
     hair_length_descriptor,
     height_descriptor,
     horn_length_descriptor,
@@ -142,6 +148,41 @@ _LONG_TROUSER_KEYWORDS = (
 )
 _SHORT_OR_OPEN_LEG_KEYWORDS = ("shorts", "hotpants", "skirt", "miniskirt", "kilt", "loincloth", "sarong")
 
+_CUSTOM_FOOTWEAR_OR_FULL_OUTFIT_KEYWORDS = (
+    "shoe",
+    "shoes",
+    "boot",
+    "boots",
+    "heel",
+    "heels",
+    "sandal",
+    "sandals",
+    "sneaker",
+    "sneakers",
+    "geta",
+    "loafer",
+    "loafers",
+    "slipper",
+    "slippers",
+    "clog",
+    "clogs",
+    "sock",
+    "socks",
+    "stocking",
+    "stockings",
+    "tights",
+    "pantyhose",
+    "barefoot",
+    "footwear",
+    "uniform",
+    "armor",
+    "armour",
+    "costume",
+    "full outfit",
+    "kimono",
+    "suit",
+)
+
 _CUSTOM_EXPOSED_KEYWORDS = (
     "nude",
     "naked",
@@ -180,31 +221,46 @@ class CharacterPromptSections:
     """Extracted visual features organized strictly by priority group."""
     core_identity: List[str] = field(default_factory=list)
     head_face: List[str] = field(default_factory=list)
+    head_face_tags: List[str] = field(default_factory=list)
     body_build: List[str] = field(default_factory=list)
     body_build_llm: List[str] = field(default_factory=list)
     clothing: List[str] = field(default_factory=list)
+    clothing_tags: List[str] = field(default_factory=list)
     clothing_slotted: List[str] = field(default_factory=list)
     covered_clothing_slotted: List[str] = field(default_factory=list)
     missing_slots: List[str] = field(default_factory=list)
+    direct_missing_tags: List[str] = field(default_factory=list)
     exposed_genitals: List[str] = field(default_factory=list)
     exposed_genitals_llm: List[str] = field(default_factory=list)
     race_prompt_snippets: List[str] = field(default_factory=list)
     equipped_weapons: List[str] = field(default_factory=list)
     undress_state: str = ""
     is_custom_clothes: bool = False
+    hair_is_multicolored: bool = False
+    hair_pattern_name: str = ""
+    hair_primary_colour: str = ""
+    hair_secondary_colour: str = ""
+    hair_pattern_tags: List[str] = field(default_factory=list)
+    eyes_are_heterochromatic: bool = False
+    eye_colours: List[str] = field(default_factory=list)
 
 
-def _join_colours(cols: List[str]) -> str:
+def _join_colours(cols: List[str], comma_free: bool = False) -> str:
     if not cols:
         return ""
     if len(cols) == 1:
         return cols[0]
     if len(cols) == 2:
         return f"{cols[0]} and {cols[1]}"
+    if comma_free:
+        return " ".join(cols[:-1]) + f" and {cols[-1]}"
     return ", ".join(cols[:-1]) + f", and {cols[-1]}"
 
 
-def _covering_colour_phrase(cov: BodyCovering) -> str:
+def _covering_colour_phrase(cov: BodyCovering, respect_pattern: bool = True) -> str:
+    """Format covering colour(s), ignoring leftover c2 when pattern is plain/single-colour."""
+    if respect_pattern and not covering_uses_second_colour(cov.pattern):
+        return humanize_colour(cov.c1)
     return _join_colours(unique_colours([cov.c1, cov.c2]))
 
 
@@ -423,22 +479,153 @@ def _find_skin_covering(char: CharacterRecord) -> BodyCovering | None:
     return None
 
 
+# Humanoid body-part types that do NOT make a character a furry/anthro morph.
+_NON_ANTHRO_BODY_PART_TYPES = {
+    "",
+    "HUMAN",
+    "NONE",
+    "ANGEL",
+    "DEMON",
+    "DEMON_COMMON",
+    "LILIN",
+    "ELF",
+    "IMP",
+    "SLIME",
+    "ELEMENTAL",
+}
+
+# Races whose tails are bare skin rather than fur/scales/feathers.
+_SKIN_TAIL_RACES = {"RAT", "MOUSE", "OPOSSUM", "DEMON", "IMP", "LILIN"}
+
+# Known LT body-part -> covering prefix aliases (e.g. COW_MORPH -> BOVINE_FUR, CAT_MORPH -> FELINE_FUR).
+_RACE_COVERING_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "COW": ("BOVINE", "COW"),
+    "CAT": ("FELINE", "CAT"),
+    "DOG": ("CANINE", "DOG"),
+    "WOLF": ("LYCAN", "WOLF", "CANINE"),
+    "FOX": ("FOX", "VULPINE"),
+    "HORSE": ("HORSE", "EQUINE"),
+    "SHEEP": ("SHEEP", "OVINE"),
+    "RABBIT": ("RABBIT", "LAPINE"),
+    "RAT": ("RAT",),
+    "MOUSE": ("MOUSE",),
+    "BAT": ("BAT",),
+    "DEER": ("DEER",),
+    "REINDEER": ("REINDEER", "DEER"),
+    "HYENA": ("HYENA",),
+    "SQUIRREL": ("SQUIRREL",),
+    "BADGER": ("BADGER",),
+    "ALLIGATOR": ("ALLIGATOR",),
+    "HARPY": ("FEATHER", "HARPY"),
+    "SPIDER": ("SPIDER", "ARACHNID"),
+    "SNAKE": ("SNAKE",),
+}
+
+
+def _is_anthro_body_part(part_type: str) -> bool:
+    """True if a body-part type represents a non-human animal/furry/scaly/feathered morph."""
+    key = (part_type or "").strip().upper()
+    if key in _NON_ANTHRO_BODY_PART_TYPES:
+        return False
+    if key.startswith(("DEMON_", "ANGEL_", "ELF_", "LILIN_", "IMP_", "SLIME_", "HUMAN_")):
+        return False
+    return True
+
+
+def _extract_part_race_prefixes(part_type: str) -> List[str]:
+    """Derive candidate covering prefixes from a vanilla or modded body-part XML ID."""
+    key = (part_type or "").strip().upper()
+    if not key or key in {"HUMAN", "NONE"}:
+        return []
+    prefixes: List[str] = []
+    # Strip trailing part suffixes (_TORSO, _EAR, _TAIL, _ARM, _LEG, _FACE, _WING, _MORPH)
+    stripped = re.sub(r"_(?:TORSO|EAR|EARS|TAIL|ARM|LEG|FACE|WING|WINGS|MORPH)(?:_[A-Z0-9]+)?$", "", key)
+    if stripped:
+        prefixes.append(stripped)
+    # Modded "<AUTHOR>_<RACE>_<PART>" -> also check <RACE>
+    m = re.match(r"^[A-Z0-9]+_([A-Z0-9]+)(?:_|$)", stripped)
+    if m and m.group(1) not in prefixes:
+        prefixes.append(m.group(1))
+    # Expand known LT aliases (COW -> BOVINE, CAT -> FELINE, etc.)
+    expanded: List[str] = []
+    for p in prefixes:
+        if p not in expanded:
+            expanded.append(p)
+        for alias in _RACE_COVERING_ALIASES.get(p, ()):
+            if alias not in expanded:
+                expanded.append(alias)
+    return expanded
+
+
+def _find_part_covering(
+    char: CharacterRecord,
+    part_type: str,
+    prefer_skin: bool = False,
+) -> Optional[BodyCovering]:
+    """Resolve the active covering (fur/wool/scales/feathers/hair/skin) for a specific body part."""
+    prefixes = _extract_part_race_prefixes(part_type)
+    if not prefixes:
+        return None
+
+    coat_suffixes = (
+        ("_SKIN", "_FUR", "_WOOL", "_SCALES", "_FEATHERS", "_FEATHER", "_CHITIN")
+        if prefer_skin
+        else ("_FUR", "_WOOL", "_SCALES", "_FEATHERS", "_FEATHER", "_CHITIN", "_SKIN")
+    )
+
+    for suffix in coat_suffixes:
+        for pref in prefixes:
+            cand = f"{pref}{suffix}"
+            if cand in char.coverings and not _is_elemental_covering_key(cand):
+                if cand.startswith(("HAIR_", "BODY_HAIR_", "PUBIC_HAIR_")):
+                    continue
+                return char.coverings[cand]
+            # Also match "<AUTHOR>_<RACE><suffix>" (e.g. INNOXIA_MOUSE_FUR, WARWAR_ALRAUNE_SKIN)
+            for key, cov in char.coverings.items():
+                if _is_elemental_covering_key(key) or key.startswith(("HAIR_", "BODY_HAIR_", "PUBIC_HAIR_")):
+                    continue
+                if key.endswith(suffix) and (key.startswith(f"{pref}_") or f"_{pref}{suffix}" in key):
+                    return cov
+
+    # LT special case: horse body coat covering is named HORSE_HAIR (never match other *_HAIR head hair!)
+    if any(p in {"HORSE", "EQUINE"} for p in prefixes) and "HORSE_HAIR" in char.coverings:
+        return char.coverings["HORSE_HAIR"]
+    return None
+
+
 def _has_full_body_coat(char: CharacterRecord) -> bool:
     """True when the main torso/arms/legs/face are non-human morph parts."""
     main_parts = (char.torso_type, char.arm_type, char.leg_type, char.face_type)
-    return any((p or "").upper() not in {"", "HUMAN", "NONE"} for p in main_parts)
+    return any(_is_anthro_body_part(p) for p in main_parts)
 
 
 def _find_morph_coat_coverings(char: CharacterRecord) -> List[BodyCovering]:
-    """Return fur/scale/feather coverings only when actually present on main body or morph parts."""
+    """Return fur/wool/scale/feather/chitin/horse-hair coverings on active anthro body parts."""
     if not _has_full_body_coat(char):
         return []
-    coat_suffixes = ("_FUR", "_SCALES", "_FEATHERS", "_SLIME", "_CHITIN")
+    coat_suffixes = ("_FUR", "_WOOL", "_SCALES", "_FEATHERS", "_FEATHER", "_CHITIN")
     found: List[BodyCovering] = []
-    for key, cov in char.coverings.items():
-        if key.startswith("HAIR_") or key.startswith("BODY_HAIR_"):
+    seen_keys: Set[str] = set()
+
+    # First check explicit coverings for active anthro main parts (handles HORSE_HAIR, INNOXIA_SHEEP_WOOL, etc.)
+    for part in (char.torso_type, char.face_type, char.arm_type, char.leg_type):
+        if not _is_anthro_body_part(part):
             continue
-        if key.endswith(coat_suffixes):
+        cov = _find_part_covering(char, part, prefer_skin=False)
+        if cov is not None and cov.covering_type not in seen_keys and not cov.covering_type.endswith("_SKIN"):
+            seen_keys.add(cov.covering_type)
+            found.append(cov)
+
+    if found:
+        return found
+
+    for key, cov in char.coverings.items():
+        if key in seen_keys or _is_elemental_covering_key(key):
+            continue
+        if key.startswith(("HAIR_", "BODY_HAIR_", "PUBIC_HAIR_")):
+            continue
+        if key.endswith(coat_suffixes) or key == "HORSE_HAIR":
+            seen_keys.add(key)
             found.append(cov)
     return found
 
@@ -598,11 +785,12 @@ def _format_single_clothing_item(
     item: ClothingItem,
     include_slots: bool = False,
     revealed_under: Optional[List[str]] = None,
+    comma_free_colours: bool = False,
 ) -> str:
     """Format one garment with deduplicated colours, displacement state, and optional reveal note."""
     name = item.display_name
     cols = _dedupe_colours_for_name(name, item.colours)
-    col_text = _join_colours(cols)
+    col_text = _join_colours(cols, comma_free=comma_free_colours)
     desc = f"{col_text} {name}" if col_text else name
     notes: List[str] = []
     if item.is_displaced:
@@ -721,12 +909,16 @@ def format_genital_descriptions(
     visibility: GenitalVisibility,
     include_refs: bool = False,
 ) -> List[str]:
-    """Format concise, faithful genital descriptions ONLY for exposed organs (single or dual)."""
+    """Format concise, faithful genital descriptions ONLY for exposed organs (single or dual).
+
+    Any numeric `(ref: ... cm)` cues are placed cleanly at the END of the organ phrase
+    rather than injected in the middle of modifiers.
+    """
     parts: List[str] = []
 
     if char.has_penis and visibility.penis_exposed:
         p_bits: List[str] = []
-        len_desc = penis_length_descriptor(char.penis_size_cm, include_cm_ref=include_refs)
+        len_desc = penis_length_descriptor(char.penis_size_cm, include_cm_ref=False)
         if len_desc:
             p_bits.append(len_desc)
         if char.penis_girth != 3:  # omit redundant default 'averagely-girthed'
@@ -741,6 +933,8 @@ def format_genital_descriptions(
         p_bits.append("penis")
         if char.penis_pierced:
             p_bits.append("(pierced)")
+        if include_refs and char.penis_size_cm >= 0:
+            p_bits.append(f"(ref: {char.penis_size_cm} cm)")
         parts.append("exposed " + " ".join(p_bits))
 
         # External testicles only (skip internal testicles)
@@ -768,8 +962,11 @@ def format_genital_descriptions(
         elif char.labia_size == 0 and not char.has_penis:
             v_bits.append("with neat labia")
         if char.clit_size_cm >= 2:
-            clit_txt = clitoris_size_descriptor(char.clit_size_cm, include_cm_ref=include_refs)
-            v_bits.append(f"and {clit_txt} clitoris")
+            clit_txt = clitoris_size_descriptor(char.clit_size_cm, include_cm_ref=False)
+            clit_phrase = f"and {clit_txt} clitoris"
+            if include_refs:
+                clit_phrase += f" (ref: {char.clit_size_cm} cm)"
+            v_bits.append(clit_phrase)
         if char.vagina_pierced:
             v_bits.append("(pierced)")
         parts.append("exposed " + " ".join(v_bits))
@@ -778,22 +975,34 @@ def format_genital_descriptions(
 
 
 def analyze_missing_clothing_slots(char: CharacterRecord) -> Tuple[List[str], str]:
-    """Identify key unequipped slots and overall state of undress (respecting displaced items)."""
-    if not char.equipped_clothing:
-        return ["nude (no clothes equipped)"], "nude"
+    """Identify key unequipped slots and overall state of undress.
 
-    active_items = [item for item in char.equipped_clothing if not item.is_displaced]
-    slots = {(item.slot or "").strip().upper() for item in active_items}
-    names = " ".join(item.display_name.lower() for item in active_items)
-    has_full_body = any(kw in names for kw in _FULL_BODY_KEYWORDS)
-    has_lower_garment = any(kw in names for kw in _LOWER_COVERAGE_KEYWORDS)
+    A displaced garment (e.g., a lifted/pulled-up skirt) is still equipped and NOT
+    reported as missing bottoms, preventing prompts from erasing displaced garments.
+    When the character has non-morphed (human) legs and neither footwear nor socks
+    equipped (including when nude), explicitly reports barefoot human feet.
+    """
+    has_morphed_legs = _is_anthro_body_part(char.leg_type)
+    if not char.equipped_clothing:
+        missing_nude = ["nude (no clothes equipped)"]
+        if not has_morphed_legs:
+            missing_nude.append("barefoot (human feet, no footwear or socks equipped)")
+        return missing_nude, "nude"
+
+    equipped_slots = {(item.slot or "").strip().upper() for item in char.equipped_clothing}
+    equipped_names = " ".join(item.display_name.lower() for item in char.equipped_clothing)
+    has_full_body = any(kw in equipped_names for kw in _FULL_BODY_KEYWORDS)
+    has_lower_garment = any(kw in equipped_names for kw in _LOWER_COVERAGE_KEYWORDS)
 
     missing: List[str] = []
-    has_top = bool(slots & {"TORSO_UNDER", "TORSO_OVER"}) or has_full_body
-    has_bottom = ("LEG" in slots) or has_lower_garment
-    has_underwear = ("GROIN" in slots) or any(kw in names for kw in ("swimsuit", "bodysuit", "catsuit", "leotard"))
-    has_bra = ("CHEST" in slots) or has_full_body
-    has_foot = any((item.slot or "").strip().upper() == "FOOT" for item in char.equipped_clothing)
+    has_top = bool(equipped_slots & {"TORSO_UNDER", "TORSO_OVER"}) or has_full_body
+    has_bottom = ("LEG" in equipped_slots) or has_lower_garment
+    has_underwear = ("GROIN" in equipped_slots) or any(
+        kw in equipped_names for kw in ("swimsuit", "bodysuit", "catsuit", "leotard")
+    )
+    has_bra = ("CHEST" in equipped_slots) or has_full_body
+    has_foot = "FOOT" in equipped_slots
+    has_sock = "SOCK" in equipped_slots
 
     if not has_top:
         missing.append("no top/shirt covering torso")
@@ -803,8 +1012,10 @@ def analyze_missing_clothing_slots(char: CharacterRecord) -> Tuple[List[str], st
         missing.append("bare-chested (no bra/chest covering)")
     if not has_underwear:
         missing.append("no underwear covering groin")
-    if not has_foot:
-        missing.append("barefoot (no footwear equipped)")
+    if not has_foot and not has_sock and not has_morphed_legs:
+        missing.append("barefoot (human feet, no footwear or socks equipped)")
+    elif not has_foot and has_sock:
+        missing.append("wearing socks only (no shoes equipped)")
 
     if not has_top and not has_bottom:
         state = "mostly nude / minimal attire"
@@ -814,6 +1025,35 @@ def analyze_missing_clothing_slots(char: CharacterRecord) -> Tuple[List[str], st
         state = "clothed"
 
     return missing, state
+
+
+def _build_direct_missing_tags(char: CharacterRecord, subject_tag: str) -> List[str]:
+    """Return concise, image-gen-friendly tags for genuinely unequipped slots (Direct Tags/Mixed)."""
+    has_morphed_legs = _is_anthro_body_part(char.leg_type)
+    if not char.equipped_clothing:
+        return ["barefoot"] if not has_morphed_legs else []
+    equipped_slots = {(item.slot or "").strip().upper() for item in char.equipped_clothing}
+    equipped_names = " ".join(item.display_name.lower() for item in char.equipped_clothing)
+    has_full_body = any(kw in equipped_names for kw in _FULL_BODY_KEYWORDS)
+    has_lower_garment = any(kw in equipped_names for kw in _LOWER_COVERAGE_KEYWORDS)
+
+    has_top = bool(equipped_slots & {"TORSO_UNDER", "TORSO_OVER"}) or has_full_body
+    has_bottom = ("LEG" in equipped_slots) or has_lower_garment
+    has_underwear = ("GROIN" in equipped_slots) or any(
+        kw in equipped_names for kw in ("swimsuit", "bodysuit", "catsuit", "leotard")
+    )
+    has_bra = ("CHEST" in equipped_slots) or has_full_body
+    has_foot = "FOOT" in equipped_slots
+    has_sock = "SOCK" in equipped_slots
+
+    tags: List[str] = []
+    if not has_top and not has_bra:
+        tags.append("shirtless" if (subject_tag == "1boy" and char.breast_size <= 0) else "topless")
+    if not has_bottom:
+        tags.append("bottomless" if not has_underwear else "no pants")
+    if not has_foot and not has_sock and not has_morphed_legs:
+        tags.append("barefoot")
+    return tags
 
 
 def _display_age_info(char: CharacterRecord) -> Tuple[Optional[int], str]:
@@ -876,17 +1116,29 @@ def extract_prompt_sections(
         if char.body_material and char.body_material.upper() != "FLESH":
             sections.core_identity.append(f"{humanize_token(char.body_material)} body")
 
-        skin = _find_skin_covering(char)
-        if skin:
-            skin_col = humanize_colour(skin.c1)
-            if skin_col:
-                sections.core_identity.append(f"{skin_col} skin")
+        morph_coats = [c for c in _find_morph_coat_coverings(char) if not c.covering_type.startswith("SLIME_")]
+        has_anthro_coat_or_muzzle = bool(morph_coats) and (
+            _is_anthro_body_part(char.torso_type) or _is_anthro_body_part(char.face_type)
+        )
+        if has_anthro_coat_or_muzzle:
+            sections.core_identity.append("anthro")
+            if any(c.covering_type.endswith(("_FUR", "_WOOL")) or c.covering_type == "HORSE_HAIR" for c in morph_coats):
+                sections.core_identity.append("furry")
 
-        for coat in _find_morph_coat_coverings(char):
-            if coat.covering_type.startswith("SLIME_"):
-                continue
-            coat_col = _covering_colour_phrase(coat)
+        # Only emit torso skin when torso is NOT covered by a full animal coat (fur/scales/feathers/wool)
+        torso_covered_by_coat = _is_anthro_body_part(char.torso_type) and bool(morph_coats)
+        if not torso_covered_by_coat:
+            skin = _find_skin_covering(char)
+            if skin:
+                skin_col = humanize_colour(skin.c1)
+                if skin_col:
+                    sections.core_identity.append(f"{skin_col} skin")
+
+        for coat in morph_coats:
+            coat_col = _covering_colour_phrase(coat, respect_pattern=True)
             coat_label = humanize_token(coat.covering_type)
+            if coat_label == "horse hair":
+                coat_label = "horse coat"
             if coat_col:
                 parts = [coat_col]
                 if coat.pattern and coat.pattern.upper() not in {"NONE", "FLUID"}:
@@ -894,67 +1146,182 @@ def extract_prompt_sections(
                 parts.append(coat_label)
                 sections.core_identity.append(" ".join(parts))
 
-    # --- 2. Head & Face (hair, eyes, ears, horns, antennae, face/makeup) ---
+    # --- 2. Head & Face (hair + pattern, eyes + heterochromia, ears, horns, antennae, face/makeup) ---
     hair_len = hair_length_descriptor(char.hair_length_cm)
     hair_style = humanize_token(char.hair_style)
+    hair_style_tag = format_hair_style_tag(char.hair_style)
     hair_cov = _find_hair_covering(char)
-    if _is_slime_material(char) and hair_cov is not None and hair_cov.covering_type.startswith("SLIME_"):
-        hair_col = _slime_covering_phrase(hair_cov, noun="slime")
-    else:
-        hair_col = _covering_colour_phrase(hair_cov) if hair_cov else ""
     if hair_len == "bald":
         sections.head_face.append("bald head")
+        sections.head_face_tags.append("bald")
     else:
-        hair_bits = [b for b in (hair_len, hair_col, hair_style, "hair") if b]
-        sections.head_face.append(" ".join(hair_bits))
+        is_slime_hair = (
+            _is_slime_material(char)
+            and hair_cov is not None
+            and hair_cov.covering_type.startswith("SLIME_")
+        )
+        pat_upper = (hair_cov.pattern or "").strip().upper() if hair_cov else ""
+        pat_display = format_hair_pattern_display(pat_upper) if hair_cov else ""
+        sections.hair_pattern_name = pat_display
+
+        if is_slime_hair and hair_cov is not None:
+            hair_c1 = _slime_covering_phrase(hair_cov, noun="slime")
+            hair_c2 = (
+                humanize_colour(hair_cov.c2)
+                if covering_uses_second_colour(pat_upper)
+                else ""
+            )
+        elif hair_cov is not None:
+            hair_c1 = humanize_colour(hair_cov.c1)
+            hair_c2 = (
+                humanize_colour(hair_cov.c2)
+                if covering_uses_second_colour(pat_upper)
+                else ""
+            )
+        else:
+            hair_c1 = ""
+            hair_c2 = ""
+
+        sections.hair_primary_colour = hair_c1
+        has_distinct_c2 = bool(hair_c2 and hair_c2 != hair_c1)
+
+        if has_distinct_c2:
+            sections.hair_is_multicolored = True
+            sections.hair_secondary_colour = hair_c2
+            pat_tags = format_hair_pattern_tags(pat_upper, hair_c2)
+            pat_nat = format_hair_pattern_natural(pat_upper, hair_c2)
+            sections.hair_pattern_tags = pat_tags
+
+            # Natural English / Character Details / LLM summary
+            base_bits = [b for b in (hair_len, "multicolored", hair_c1, hair_style, "hair") if b]
+            hair_nat = " ".join(base_bits)
+            if pat_nat:
+                hair_nat += f" with {pat_nat}"
+            if pat_display:
+                hair_nat += f" (pattern: {pat_display})"
+            sections.head_face.append(hair_nat)
+
+            # Direct Tags / Mixed: <length>, <style>, multicolored hair, <c1> hair, <pattern tags>
+            if hair_len:
+                sections.head_face_tags.append(f"{hair_len} hair")
+            if hair_style_tag:
+                sections.head_face_tags.append(hair_style_tag)
+            sections.head_face_tags.append("multicolored hair")
+            if hair_c1:
+                sections.head_face_tags.append(f"{hair_c1} hair")
+            sections.head_face_tags.extend(pat_tags)
+        else:
+            # Single-colour hair (pattern == NONE ignores leftover c2!)
+            hair_bits = [b for b in (hair_len, hair_c1, hair_style, "hair") if b]
+            hair_nat = " ".join(hair_bits)
+            if pat_display:
+                hair_nat += f" (pattern: {pat_display})"
+            sections.head_face.append(hair_nat)
+
+            if hair_len:
+                sections.head_face_tags.append(f"{hair_len} hair")
+            if hair_style_tag:
+                sections.head_face_tags.append(hair_style_tag)
+            if hair_c1:
+                sections.head_face_tags.append(f"{hair_c1} hair")
+            if pat_display:
+                sections.head_face_tags.append(f"{pat_display} hair")
 
     eye_cov = _find_eye_covering(char)
-    if _is_slime_material(char) and eye_cov is not None and eye_cov.covering_type.startswith("SLIME_"):
-        eye_col = f"{_covering_colour_phrase(eye_cov)} slime".strip()
+    eye_is_slime = (
+        _is_slime_material(char)
+        and eye_cov is not None
+        and eye_cov.covering_type.startswith("SLIME_")
+    )
+    if eye_is_slime and eye_cov is not None:
+        eye_cols = unique_colours([eye_cov.c1, eye_cov.c2]) if covering_uses_second_colour(eye_cov.pattern) else unique_colours([eye_cov.c1])
+        eye_col = f"{_join_colours(eye_cols)} slime".strip()
+    elif eye_cov is not None:
+        eye_cols = (
+            unique_colours([eye_cov.c1, eye_cov.c2])
+            if covering_uses_second_colour(eye_cov.pattern)
+            else unique_colours([eye_cov.c1])
+        )
+        eye_col = _join_colours(eye_cols)
     else:
-        eye_col = _covering_colour_phrase(eye_cov) if eye_cov else ""
+        eye_cols = []
+        eye_col = ""
+
+    is_heterochromia = len(eye_cols) >= 2 or (
+        eye_cov is not None and (eye_cov.pattern or "").strip().upper() == "EYE_IRISES_HETEROCHROMATIC"
+    )
+    sections.eyes_are_heterochromatic = is_heterochromia
+    sections.eye_colours = eye_cols
+
     eye_desc = f"{eye_col} eyes" if eye_col else "eyes"
+    if is_heterochromia:
+        eye_desc += " (heterochromia)"
+    pupil_tag = ""
     if char.pupil_shape and char.pupil_shape.upper() not in {"NORMAL", "ROUND"}:
-        eye_desc += f" with {humanize_token(char.pupil_shape)} pupils"
+        pupil_tag = f"{humanize_token(char.pupil_shape)} pupils"
+        eye_desc += f" with {pupil_tag}"
     if char.eye_pairs > 1:
         eye_desc = f"{char.eye_pairs} pairs of {eye_desc}"
     sections.head_face.append(eye_desc)
 
+    # Direct Tags / Mixed: put 'heterochromia' BEFORE eye colours and separate pupil shape tag
+    if is_heterochromia:
+        sections.head_face_tags.append("heterochromia")
+    eye_tag = f"{eye_col} eyes" if eye_col else "eyes"
+    if char.eye_pairs > 1:
+        eye_tag = f"{char.eye_pairs} pairs of {eye_tag}"
+    sections.head_face_tags.append(eye_tag)
+    if pupil_tag:
+        sections.head_face_tags.append(pupil_tag)
+
+    head_extras: List[str] = []
     if char.ear_type and char.ear_type.upper() not in {"HUMAN", "NONE"}:
         ear_name = format_subspecies(char.ear_type).replace("-morph", "")
-        sections.head_face.append(f"{ear_name} ears")
+        ear_col = ""
+        if not _is_slime_material(char):
+            ear_cov = _find_part_covering(char, char.ear_type, prefer_skin=False)
+            if ear_cov is not None and not ear_cov.covering_type.endswith("_SKIN"):
+                ear_col = _covering_colour_phrase(ear_cov, respect_pattern=True)
+        head_extras.append(f"{ear_col} {ear_name} ears".strip())
 
     if char.horn_type and char.horn_type.upper() != "NONE":
         h_len = horn_length_descriptor(char.horn_length_cm)
         h_cov = char.coverings.get("HORN")
-        h_col = _covering_colour_phrase(h_cov) if h_cov else ""
+        h_col = _covering_colour_phrase(h_cov, respect_pattern=True) if h_cov else ""
         h_name = humanize_token(char.horn_type)
         bits = [b for b in (h_len, h_col, h_name, "horns") if b]
-        sections.head_face.append(" ".join(bits))
+        head_extras.append(" ".join(bits))
 
     if char.antenna_type and char.antenna_type.upper() != "NONE":
         a_name = humanize_token(char.antenna_type)
-        sections.head_face.append(f"{a_name} antennae")
+        head_extras.append(f"{a_name} antennae")
 
     if char.face_type and char.face_type.upper() not in {"HUMAN", "NONE"}:
-        sections.head_face.append(f"{format_subspecies(char.face_type)} face")
+        face_species = format_subspecies(char.face_type)
+        if _is_anthro_body_part(char.face_type):
+            head_extras.append(f"anthropomorphic {face_species} face/muzzle")
+        else:
+            head_extras.append(f"{face_species} face")
 
     f_hair = facial_hair_descriptor(char.facial_hair)
     if f_hair:
-        sections.head_face.append(f_hair)
+        head_extras.append(f_hair)
 
     if char.lip_size >= 2:
-        sections.head_face.append(lip_size_descriptor(char.lip_size))
+        head_extras.append(lip_size_descriptor(char.lip_size))
 
     lipstick = char.coverings.get("MAKEUP_LIPSTICK")
     if lipstick and humanize_colour(lipstick.c1):
-        sections.head_face.append(f"{humanize_colour(lipstick.c1)} lipstick")
+        head_extras.append(f"{humanize_colour(lipstick.c1)} lipstick")
     eyeliner = char.coverings.get("MAKEUP_EYE_LINER")
     if eyeliner and humanize_colour(eyeliner.c1):
-        sections.head_face.append(f"{humanize_colour(eyeliner.c1)} eyeliner")
+        head_extras.append(f"{humanize_colour(eyeliner.c1)} eyeliner")
     eyeshadow = char.coverings.get("MAKEUP_EYE_SHADOW")
     if eyeshadow and humanize_colour(eyeshadow.c1):
-        sections.head_face.append(f"{humanize_colour(eyeshadow.c1)} eyeshadow")
+        head_extras.append(f"{humanize_colour(eyeshadow.c1)} eyeshadow")
+
+    sections.head_face.extend(head_extras)
+    sections.head_face_tags.extend(head_extras)
 
     # --- 3. Body & Build (relative stature, frame, muscle, bust, hips, ass, tail, wings) ---
     # Keep direct prompt free of raw cm & cup letters; include them as ref-only in body_build_llm.
@@ -990,17 +1357,69 @@ def extract_prompt_sections(
     sections.body_build_llm.extend([hip_llm, ass_txt])
 
     extra_anatomy: List[str] = []
+    # Transformed non-human animal limbs & foot structure (so LLM/image-gen knows limbs are morphed!)
+    if _is_anthro_body_part(char.arm_type):
+        arm_species = format_subspecies(char.arm_type).replace("-morph", "")
+        arm_col = ""
+        if not _is_slime_material(char):
+            arm_cov = _find_part_covering(char, char.arm_type, prefer_skin=False)
+            if arm_cov is not None and not arm_cov.covering_type.endswith("_SKIN"):
+                arm_col = _covering_colour_phrase(arm_cov, respect_pattern=True)
+        extra_anatomy.append(f"{arm_col} {arm_species} arms".strip())
+
+    if _is_anthro_body_part(char.leg_type):
+        leg_species = format_subspecies(char.leg_type).replace("-morph", "")
+        foot_prefix = ""
+        fs_upper = (char.foot_structure or "").strip().upper()
+        if fs_upper == "DIGITIGRADE":
+            foot_prefix = "digitigrade"
+        elif fs_upper == "UNGULIGRADE":
+            foot_prefix = "hooved"
+        elif fs_upper and fs_upper not in {"PLANTIGRADE", "NONE"}:
+            foot_prefix = humanize_token(fs_upper)
+        leg_bits = [b for b in (foot_prefix, leg_species, "legs") if b]
+        extra_anatomy.append(" ".join(leg_bits))
+
     if char.tail_type and char.tail_type.upper() != "NONE":
         tail_species = format_subspecies(char.tail_type).replace("-morph", "")
-        if char.tail_count > 1:
-            extra_anatomy.append(f"{char.tail_count} {tail_species} tails")
-        else:
-            extra_anatomy.append(f"{tail_species} tail")
+        tail_col = ""
+        if not _is_slime_material(char):
+            tail_prefixes = _extract_part_race_prefixes(char.tail_type)
+            prefer_skin = any(p in _SKIN_TAIL_RACES for p in tail_prefixes)
+            tail_cov = _find_part_covering(char, char.tail_type, prefer_skin=prefer_skin)
+            if tail_cov is not None:
+                tail_col = _covering_colour_phrase(tail_cov, respect_pattern=True)
+        tail_direct = format_tail_description(
+            tail_species=tail_species,
+            tail_count=char.tail_count,
+            tail_colour=tail_col,
+            tail_length_ratio=char.tail_length,
+            tail_girth=char.tail_girth,
+            height_cm=char.height_cm,
+            include_refs=False,
+        )
+        tail_llm = format_tail_description(
+            tail_species=tail_species,
+            tail_count=char.tail_count,
+            tail_colour=tail_col,
+            tail_length_ratio=char.tail_length,
+            tail_girth=char.tail_girth,
+            height_cm=char.height_cm,
+            include_refs=True,
+        )
+        sections.body_build.append(tail_direct)
+        sections.body_build_llm.append(tail_llm)
 
     if char.wing_type and char.wing_type.upper() != "NONE":
         w_size = wing_size_descriptor(char.wing_size)
         w_name = format_subspecies(char.wing_type).replace("-morph", "")
-        extra_anatomy.append(f"{w_size} {w_name} wings")
+        w_col = ""
+        if not _is_slime_material(char):
+            w_cov = _find_part_covering(char, char.wing_type, prefer_skin=False)
+            if w_cov is not None:
+                w_col = _covering_colour_phrase(w_cov, respect_pattern=True)
+        w_bits = [b for b in (w_size, w_col, w_name, "wings") if b]
+        extra_anatomy.append(" ".join(w_bits))
 
     if char.tentacle_type and char.tentacle_type.upper() != "NONE":
         extra_anatomy.append(f"{humanize_token(char.tentacle_type)} tentacles")
@@ -1017,15 +1436,28 @@ def extract_prompt_sections(
         custom_clean = (custom_clothes or "").strip()
         if custom_clean:
             sections.clothing.append(custom_clean)
+            sections.clothing_tags.append(custom_clean)
             sections.clothing_slotted.append(custom_clean)
+            # For human-legged characters in custom attire without mentioned footwear/socks/full outfit, note barefoot
+            if not _is_anthro_body_part(char.leg_type) and not any(
+                kw in custom_clean.lower() for kw in _CUSTOM_FOOTWEAR_OR_FULL_OUTFIT_KEYWORDS
+            ):
+                sections.direct_missing_tags.append("barefoot")
         else:
             sections.clothing.append("unclothed / simple portrait attire")
+            sections.clothing_tags.append("unclothed / simple portrait attire")
             sections.clothing_slotted.append("unclothed / simple portrait attire")
+            if not _is_anthro_body_part(char.leg_type):
+                sections.direct_missing_tags.append("barefoot")
     else:
         sections.is_custom_clothes = False
         cloth_vis = analyze_clothing_visibility(char)
         equipped_visible = [
-            _format_single_clothing_item(item, include_slots=False)
+            _format_single_clothing_item(item, include_slots=False, comma_free_colours=False)
+            for item in cloth_vis.visible_items
+        ]
+        equipped_visible_tags = [
+            _format_single_clothing_item(item, include_slots=False, comma_free_colours=True)
             for item in cloth_vis.visible_items
         ]
         equipped_visible_slotted = [
@@ -1033,6 +1465,7 @@ def extract_prompt_sections(
                 item,
                 include_slots=True,
                 revealed_under=cloth_vis.revealed_by_displacement.get(id(item)),
+                comma_free_colours=False,
             )
             for item in cloth_vis.visible_items
         ]
@@ -1042,17 +1475,21 @@ def extract_prompt_sections(
         ]
         missing, undress_state = analyze_missing_clothing_slots(char)
         sections.missing_slots = missing
+        sections.direct_missing_tags = _build_direct_missing_tags(char, subject_tag)
         sections.undress_state = undress_state
         sections.covered_clothing_slotted = covered_slotted
         if equipped_visible:
             sections.clothing.extend(equipped_visible)
+            sections.clothing_tags.extend(equipped_visible_tags)
             sections.clothing_slotted.extend(equipped_visible_slotted)
         elif char.equipped_clothing:
             # All items are covered (e.g., via extraBlockedParts)
             sections.clothing.append("concealed clothing")
+            sections.clothing_tags.append("concealed clothing")
             sections.clothing_slotted.append("concealed clothing")
         else:
             sections.clothing.append("nude, no clothes equipped")
+            sections.clothing_tags.append("nude")
             sections.clothing_slotted.append("nude (no clothes equipped)")
 
     # --- 5. Optional Exposed Genitals (ONLY when enabled AND uncovered/displaced) ---
@@ -1124,13 +1561,14 @@ def build_direct_prompt(
         tags: List[str] = []
         tags.extend(t.lower() for t in sec.core_identity if t)
         tags.extend(r.lower() for r in sec.race_prompt_snippets if r)
-        tags.extend(t.lower() for t in sec.head_face if t)
+        tags.extend(t.lower() for t in (sec.head_face_tags or sec.head_face) if t)
         tags.extend(t.lower() for t in sec.body_build if t)
         if sec.is_custom_clothes:
-            tags.extend(p.strip().lower() for p in sec.clothing if p.strip())
+            tags.extend(p.strip().lower() for p in sec.clothing_tags if p.strip())
+            tags.extend(m.lower() for m in sec.direct_missing_tags if m)
         else:
-            tags.extend(c.lower() for c in sec.clothing if c)
-            tags.extend(m.lower() for m in missing_cues)
+            tags.extend(c.lower() for c in (sec.clothing_tags or sec.clothing) if c)
+            tags.extend(m.lower() for m in sec.direct_missing_tags if m)
         if sec.equipped_weapons:
             tags.extend(f"holding {w.lower()}" for w in sec.equipped_weapons)
         if extra:
@@ -1138,16 +1576,21 @@ def build_direct_prompt(
         body = ", ".join(_dedupe_preserve(tags))
 
     elif style.mode == "mixed":
-        tag_part = _dedupe_preserve(sec.core_identity + sec.race_prompt_snippets + sec.head_face)
+        tag_part = _dedupe_preserve(
+            sec.core_identity + sec.race_prompt_snippets + (sec.head_face_tags or sec.head_face)
+        )
         build_phrase = ", ".join(sec.body_build)
+        cloth_list = sec.clothing_tags or sec.clothing
         if sec.is_custom_clothes:
-            cloth_phrase = f"wearing {', '.join(sec.clothing)}"
+            cloth_phrase = f"wearing {', '.join(cloth_list)}"
+            if sec.direct_missing_tags:
+                cloth_phrase += f", {', '.join(sec.direct_missing_tags)}"
         elif sec.undress_state == "nude":
-            cloth_phrase = "nude, no clothes equipped"
+            cloth_phrase = "nude, barefoot, no clothes equipped" if "barefoot" in sec.direct_missing_tags else "nude, no clothes equipped"
         else:
-            cloth_phrase = f"wearing {', '.join(sec.clothing)}"
-            if missing_cues:
-                cloth_phrase += f", {', '.join(missing_cues)}"
+            cloth_phrase = f"wearing {', '.join(cloth_list)}"
+            if sec.direct_missing_tags:
+                cloth_phrase += f", {', '.join(sec.direct_missing_tags)}"
         parts = [", ".join(tag_part), build_phrase, cloth_phrase]
         if sec.equipped_weapons:
             parts.append(f"holding {', '.join(sec.equipped_weapons)}")
@@ -1163,8 +1606,10 @@ def build_direct_prompt(
         s3 = f"Build and anatomy: {', '.join(sec.body_build)}." if sec.body_build else ""
         if sec.is_custom_clothes:
             s4 = f"Wearing {', '.join(sec.clothing)}."
+            if "barefoot" in sec.direct_missing_tags:
+                s4 += " Barefoot."
         elif sec.undress_state == "nude":
-            s4 = "Nude, not wearing any clothing."
+            s4 = "Nude, barefoot, not wearing any clothing." if "barefoot" in sec.direct_missing_tags else "Nude, not wearing any clothing."
         else:
             s4 = f"Wearing {', '.join(sec.clothing)}."
             if missing_cues:
@@ -1231,8 +1676,18 @@ def build_llm_messages(
         user_lines.append(
             f"   Race Prompt Guide(s) (LLM extra guide — integrate faithfully): {'; '.join(sec.race_prompt_snippets)}"
         )
+    user_lines.append(f"2. Head & Face: {'; '.join(sec.head_face)}")
+    if sec.hair_is_multicolored:
+        pat_hint = ", ".join(sec.hair_pattern_tags) if sec.hair_pattern_tags else sec.hair_pattern_name
+        user_lines.append(
+            f"   (Multicolored Hair: include 'multicolored hair', base '{sec.hair_primary_colour} hair', "
+            f"and pattern styling '{pat_hint}' so the dominant colour does not take over.)"
+        )
+    if sec.eyes_are_heterochromatic:
+        user_lines.append(
+            "   (Heterochromia: character has two eye colours — include 'heterochromia' alongside the eye colours.)"
+        )
     user_lines.extend([
-        f"2. Head & Face: {'; '.join(sec.head_face)}",
         f"3. Body & Build: {'; '.join(sec.body_build_llm or sec.body_build)}",
         "   (Reference only: any '(ref: ... cm)' height/length, '(ref: ...-cup)' bust, or '(ref: girly/womanly/manly hips)' labels are ONLY to help judge exact size/proportion — do NOT include raw cm numbers, cup sizes, or the phrases 'girly hips', 'womanly hips', or 'manly hips' verbatim in the final prompt. Standard width hip descriptors such as 'narrow hips', 'wide hips', 'very wide hips', etc. may be used directly.)",
         f"4. {cloth_label}: {'; '.join(sec.clothing_slotted)}",
@@ -1258,6 +1713,17 @@ def build_llm_messages(
     if not sec.is_custom_clothes and sec.missing_slots:
         user_lines.append(
             f"   Empty/Missing Slots (do NOT invent clothes for these): {'; '.join(sec.missing_slots)}"
+        )
+    if sec.is_custom_clothes and not _is_anthro_body_part(char.leg_type):
+        user_lines.append(
+            "   Human Feet / Barefoot Rule: this character has human (non-morphed) legs and feet — "
+            "if no footwear, shoes, or socks are mentioned in (or implied as part of) the custom outfit above, "
+            "assume they are barefoot and include 'barefoot' in the prompt."
+        )
+    elif not sec.is_custom_clothes and not _is_anthro_body_part(char.leg_type) and "barefoot" in sec.direct_missing_tags:
+        user_lines.append(
+            "   Human Feet / Barefoot Rule: this character has human (non-morphed) legs and feet with no footwear "
+            "or socks equipped — include 'barefoot' in the prompt so human feet are preserved."
         )
     if char.personality_traits:
         user_lines.append(

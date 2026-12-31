@@ -9,11 +9,10 @@ Exported-character folders (data/characters/<exportName>) are intentionally NOT 
 from __future__ import annotations
 
 from datetime import datetime
-from io import BytesIO
 from pathlib import Path
 from typing import List, Optional
 
-from PIL import Image
+from app.png_metadata import GenerationMetadata, save_png_preserving_metadata
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
@@ -69,11 +68,13 @@ def save_portrait_bytes(
     character_id: str,
     prefix: str = "portrait",
     ext: str = ".png",
+    metadata: Optional[GenerationMetadata] = None,
 ) -> Path:
     """Save generated image bytes to a unique filename in the character's artwork folder.
 
-    Converts non-PNG output cleanly to PNG when ext is '.png' so ComfyUI/A1111
-    outputs are consistently compatible with Lilith's Throne.
+    Converts non-PNG output cleanly to PNG when ext is '.png' while preserving ALL
+    native PNG metadata chunks (e.g., Forge/A1111 ``parameters``, ComfyUI ``prompt`` /
+    ``workflow``, NovelAI ``Comment``) and embedding fallback metadata if absent.
     """
     target_dir = ensure_character_portrait_dir(game_root, game_id, character_id)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -89,9 +90,7 @@ def save_portrait_bytes(
 
     if suffix.lower() == ".png":
         try:
-            with Image.open(BytesIO(image_bytes)) as img:
-                img.save(candidate, format="PNG")
-            return candidate
+            return save_png_preserving_metadata(image_bytes, candidate, fallback_meta=metadata)
         except Exception:
             # Fall back to writing raw bytes if Pillow cannot decode the stream.
             pass

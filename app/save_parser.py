@@ -7,6 +7,7 @@ Parses:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -14,6 +15,88 @@ import xml.etree.ElementTree as ET
 
 from app.lt_enums import CLOTHING_SLOT_ORDER, PRESET_CONCEALMENT_LISTS, parse_month_number
 from app.models import BodyCovering, CharacterRecord, ClothingItem, ParsedSave, SaveFileInfo
+
+DEFAULT_AGE_OFFSET = 18
+
+
+@dataclass
+class MinAgeFetchResult:
+    """Result of reading <properties><settings><minAge value="..."/> from properties.xml."""
+    status: str  # "found", "missing_tag", "missing_file", "parse_error"
+    min_age: Optional[int] = None
+    properties_path: Optional[Path] = None
+    error: str = ""
+
+
+def resolve_properties_xml_path(game_folder: str | Path) -> Optional[Path]:
+    """Locate <Game Root>/data/properties.xml from a game root, data, or saves path."""
+    if not game_folder:
+        return None
+    base = Path(str(game_folder).strip())
+    if not str(base):
+        return None
+    if base.is_file() and base.name.lower() == "properties.xml":
+        return base
+
+    candidates = [
+        base / "data" / "properties.xml",
+        base / "properties.xml",
+    ]
+    if base.name.lower() == "saves" and base.parent.name.lower() == "data":
+        candidates.insert(0, base.parent / "properties.xml")
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return base / "data" / "properties.xml"
+
+
+def read_min_age_from_properties(game_folder: str | Path) -> MinAgeFetchResult:
+    """Stream-parse <properties><settings><minAge value="..."/> from data/properties.xml.
+
+    Uses streaming iterparse so large properties.xml files return immediately once
+    <minAge> or </settings> is reached.
+    """
+    prop_path = resolve_properties_xml_path(game_folder)
+    if prop_path is None or not prop_path.is_file():
+        return MinAgeFetchResult(status="missing_file", properties_path=prop_path)
+
+    in_settings = False
+    try:
+        context = ET.iterparse(str(prop_path), events=("start", "end"))
+        for event, elem in context:
+            tag = elem.tag
+            if event == "start":
+                if tag == "settings":
+                    in_settings = True
+                elif tag == "minAge" and in_settings:
+                    raw = _attr_str(elem, "value", "")
+                    try:
+                        parsed_val = max(0, int(raw))
+                    except ValueError:
+                        return MinAgeFetchResult(
+                            status="parse_error",
+                            properties_path=prop_path,
+                            error=f"Invalid <minAge> value '{raw}' in {prop_path.name}.",
+                        )
+                    return MinAgeFetchResult(
+                        status="found",
+                        min_age=parsed_val,
+                        properties_path=prop_path,
+                    )
+            else:  # end event
+                if tag == "settings" and in_settings:
+                    return MinAgeFetchResult(status="missing_tag", properties_path=prop_path)
+                if tag not in {"properties", "settings"}:
+                    elem.clear()
+    except (ET.ParseError, OSError) as exc:
+        return MinAgeFetchResult(
+            status="parse_error",
+            properties_path=prop_path,
+            error=str(exc),
+        )
+
+    return MinAgeFetchResult(status="missing_tag", properties_path=prop_path)
 
 
 def classify_save_filename(filename: str) -> str:
@@ -125,25 +208,35 @@ def calculate_character_age(
     is_player: bool = False,
     age_appearance_absolute: int = 0,
     age_appearance_difference: int = 0,
+    age_offset: int = DEFAULT_AGE_OFFSET,
 ) -> tuple[Optional[int], Optional[int]]:
-    """Compute (actual_age, apparent_age) from save date and character birth fields.
+    """Compute (actual_age, apparent_age) from save date, birth fields, and age offset.
 
-    Accounts for whether the birthday has already passed in the current in-game year.
-    Handles Lilith's Throne's historical MINIMUM_AGE=18 NPC offset when raw years < 18.
+    Mirrors Lilith's Throne's GameCharacter.getAgeValue() / getAppearsAsAgeValue() using
+    a configurable ``age_offset`` (default 18 for vanilla Lilith's Throne; forks may set
+    ``<minAge value="..."/>`` in ``data/properties.xml``, e.g. 3):
+    - Player: ``actual_age = max(age_offset, raw_years)``
+    - NPC:    ``actual_age = age_offset + raw_years``
+    - Apparent age: ``max(age_offset, age_appearance_absolute)`` when non-zero,
+      otherwise ``max(age_offset, actual_age + age_appearance_difference)``.
     """
+    offset = max(0, int(age_offset))
     actual_age: Optional[int] = None
     if current_date is not None and year_of_birth is not None:
         mob = parse_month_number(month_of_birth) or 1
         dob = day_of_birth if (day_of_birth is not None and 1 <= day_of_birth <= 31) else 1
         before_birthday = (current_date.month, current_date.day) < (mob, dob)
-        raw_years = current_date.year - year_of_birth - (1 if before_birthday else 0)
-        actual_age = raw_years
+        raw_years = max(0, current_date.year - year_of_birth - (1 if before_birthday else 0))
+        if is_player:
+            actual_age = max(offset, raw_years)
+        else:
+            actual_age = offset + raw_years
 
     apparent_age: Optional[int] = None
     if age_appearance_absolute > 0:
-        apparent_age = max(0, age_appearance_absolute)
+        apparent_age = max(offset, age_appearance_absolute)
     elif actual_age is not None:
-        apparent_age = max(0, actual_age + age_appearance_difference)
+        apparent_age = max(offset, actual_age + age_appearance_difference)
 
     return actual_age, apparent_age
 
@@ -152,6 +245,7 @@ def parse_character_element(
     char_elem: ET.Element,
     source_tag: str = "NPC",
     current_date: Optional[datetime] = None,
+    age_offset: int = DEFAULT_AGE_OFFSET,
 ) -> Optional[CharacterRecord]:
     """Parse a single <character> XML element into a CharacterRecord."""
     core = char_elem.find("core")
@@ -197,6 +291,7 @@ def parse_character_element(
         is_player=is_player,
         age_appearance_absolute=age_abs,
         age_appearance_difference=age_diff,
+        age_offset=age_offset,
     )
 
     loc_el = char_elem.find("locationInformation")
@@ -466,7 +561,11 @@ def _parse_core_date(date_elem: ET.Element, seconds_passed: int = 0) -> Optional
         return None
 
 
-def parse_save_file(save_path: Path, include_player: bool = True) -> ParsedSave:
+def parse_save_file(
+    save_path: Path,
+    include_player: bool = True,
+    age_offset: int = DEFAULT_AGE_OFFSET,
+) -> ParsedSave:
     """Parse a Lilith's Throne save XML file using streaming iterparse for speed/low memory."""
     save_path = Path(save_path)
     game_id = ""
@@ -503,6 +602,7 @@ def parse_save_file(save_path: Path, include_player: bool = True) -> ParsedSave:
                             char_el,
                             source_tag="playerCharacter",
                             current_date=current_date,
+                            age_offset=age_offset,
                         )
                         if rec is not None:
                             characters.append(rec)
@@ -514,6 +614,7 @@ def parse_save_file(save_path: Path, include_player: bool = True) -> ParsedSave:
                         char_el,
                         source_tag="NPC",
                         current_date=current_date,
+                        age_offset=age_offset,
                     )
                     if rec is not None:
                         characters.append(rec)
@@ -526,6 +627,7 @@ def parse_save_file(save_path: Path, include_player: bool = True) -> ParsedSave:
                         char_el,
                         source_tag="NPC",
                         current_date=current_date,
+                        age_offset=age_offset,
                     )
                     if rec is not None:
                         characters.append(rec)
