@@ -43,6 +43,11 @@ class ClothingItem:
         )
 
 
+def is_unique_npc_id(char_id: str) -> bool:
+    """Return True if ``char_id`` belongs to a pre-made Lilith's Throne unique NPC (``-1,<Name>``)."""
+    return (char_id or "").strip().startswith("-1,")
+
+
 @dataclass
 class CharacterRecord:
     """Normalized representation of a character parsed from a Lilith's Throne save."""
@@ -96,6 +101,7 @@ class CharacterRecord:
     horn_rows: int = 1
     antenna_type: str = "NONE"
     arm_type: str = "HUMAN"
+    arm_rows: int = 1
     torso_type: str = "HUMAN"
     leg_type: str = "HUMAN"
     leg_config: str = "BIPEDAL"
@@ -139,6 +145,11 @@ class CharacterRecord:
     @property
     def is_player(self) -> bool:
         return self.source_tag == "playerCharacter" or self.char_id == "PlayerCharacter"
+
+    @property
+    def is_unique_npc(self) -> bool:
+        """True if this character is a pre-made unique NPC (ID starting with '-1,')."""
+        return is_unique_npc_id(self.char_id)
 
     @property
     def preferred_first_name(self) -> str:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from PySide6.QtCore import QRegularExpression, QSize, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QPixmap, QRegularExpressionValidator
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSplitter,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
@@ -33,9 +34,13 @@ from app.config_store import ConfigStore, DEFAULT_BASE_PROMPT
 from app.image_backends import get_provider_capabilities
 from app.lt_enums import femininity_descriptor, format_gender_identity, format_subspecies
 from app.models import CharacterRecord, ParsedSave, SaveFileInfo
-from app.png_metadata import read_image_metadata
+from app.png_metadata import GenerationMetadata, read_image_metadata
 from app.portrait_manager import (
+    character_has_portraits,
+    classify_portrait_filename,
     delete_single_portrait,
+    determine_portrait_filename_parts,
+    get_characters_with_portraits,
     list_character_portraits,
     resolve_character_portrait_dir,
 )
@@ -44,12 +49,19 @@ from app.prompt_builder import (
     build_direct_prompt,
     build_disambiguation_summary,
     build_llm_messages,
+    build_llm_variant_rewrite_messages,
+    character_has_body_clothing,
+    check_genital_visibility,
+    make_naked_character_copy,
 )
 from app.save_parser import infer_game_folder_from_save, scan_save_files
 from app.ui.png_info_dialog import PngInfoDialog
-from app.ui.prompt_review_dialog import PromptReviewDialog
+from app.ui.prompt_review_dialog import CustomOutfitPromptDialog, PromptReviewDialog
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.workers import ImageGenWorker, LlmRefineWorker, SaveParseWorker
+
+
+PORTRAIT_INDICATOR_ICON = "🖼️"
 
 
 class MainWindow(QMainWindow):
@@ -66,6 +78,8 @@ class MainWindow(QMainWindow):
         self._filtered_chars: List[CharacterRecord] = []
         self._selected_char: Optional[CharacterRecord] = None
         self._active_portrait_dir: Optional[Path] = None
+        self._chars_with_portraits: Set[str] = set()
+        self._all_gallery_files: List[Path] = []
         self._gallery_files: List[Path] = []
         self._parse_worker: Optional[SaveParseWorker] = None
         self._llm_worker: Optional[LlmRefineWorker] = None
@@ -74,6 +88,11 @@ class MainWindow(QMainWindow):
         self._last_gen_positive = ""
         self._last_gen_negative = ""
         self._last_gen_overrides: Dict[str, Any] = {}
+        self._pending_review_negative: Optional[str] = None
+        self._pending_review_overrides: Optional[Dict[str, Any]] = None
+        self._pending_clothing_label: Optional[str] = None
+        self._pending_variant_context: Optional[Dict[str, Any]] = None
+        self._last_workflow_retry_fn = self._start_prompt_workflow
 
         self._build_ui()
         self._load_controls_from_config()
@@ -125,11 +144,21 @@ class MainWindow(QMainWindow):
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search by name, ID, race, trait, outfit...")
         self.search_edit.setClearButtonEnabled(True)
+
+        char_hdr_row = QHBoxLayout()
+        char_hdr_row.setContentsMargins(0, 0, 0, 0)
         self.char_count_label = QLabel("No save loaded.")
         self.char_count_label.setObjectName("mutedLabel")
+        self.hide_unique_chk = QCheckBox("Hide Unique")
+        self.hide_unique_chk.setToolTip(
+            "Hide pre-made unique NPCs (IDs starting with '-1,') from the character list."
+        )
+        char_hdr_row.addWidget(self.char_count_label, stretch=1)
+        char_hdr_row.addWidget(self.hide_unique_chk)
+
         self.char_list = QListWidget()
         cg.addWidget(self.search_edit)
-        cg.addWidget(self.char_count_label)
+        cg.addLayout(char_hdr_row)
         cg.addWidget(self.char_list, stretch=1)
         lv.addWidget(char_group)
         splitter.addWidget(left_panel)
@@ -275,6 +304,19 @@ class MainWindow(QMainWindow):
         )
         gg.addWidget(self.preview_label, stretch=3)
 
+        self.gallery_tabs = QTabBar()
+        self.gallery_tabs.setExpanding(False)
+        self.gallery_tabs.setDrawBase(False)
+        for tab_label, tab_key in (
+            ("All", "all"),
+            ("Clothed", "clothed"),
+            ("Partial", "partial"),
+            ("Naked", "naked"),
+        ):
+            t_idx = self.gallery_tabs.addTab(tab_label)
+            self.gallery_tabs.setTabData(t_idx, tab_key)
+        gg.addWidget(self.gallery_tabs)
+
         self.gallery_list = QListWidget()
         self.gallery_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.gallery_list.setIconSize(QSize(78, 108))
@@ -284,22 +326,33 @@ class MainWindow(QMainWindow):
         self.gallery_list.setSpacing(6)
         gg.addWidget(self.gallery_list, stretch=1)
 
-        g_btns = QHBoxLayout()
-        self.open_folder_btn = QPushButton("Open Folder")
+        g_btns_top = QHBoxLayout()
         self.refresh_gal_btn = QPushButton("Refresh")
         self.png_info_btn = QPushButton("PNG Info")
         self.png_info_btn.setToolTip("View saved prompt, seed, and generation parameters from the selected image.")
+        self.variant_btn = QPushButton("Create Nude Variant")
+        self.variant_btn.setToolTip(
+            "Create a nude variant (from the selected portrait's seed/structure, "
+            "or a fresh nude portrait if no image is selected)."
+        )
+        self.png_info_btn.setEnabled(False)
+        self.variant_btn.setEnabled(False)
+        g_btns_top.addWidget(self.refresh_gal_btn)
+        g_btns_top.addWidget(self.png_info_btn)
+        g_btns_top.addWidget(self.variant_btn)
+        g_btns_top.addStretch()
+        gg.addLayout(g_btns_top)
+
+        g_btns_bottom = QHBoxLayout()
+        self.open_folder_btn = QPushButton("Open Folder")
         self.delete_img_btn = QPushButton("Delete Image")
         self.delete_img_btn.setObjectName("dangerButton")
         self.delete_img_btn.setEnabled(False)
-        self.png_info_btn.setEnabled(False)
         self.open_folder_btn.setEnabled(False)
-        g_btns.addWidget(self.open_folder_btn)
-        g_btns.addWidget(self.refresh_gal_btn)
-        g_btns.addWidget(self.png_info_btn)
-        g_btns.addStretch()
-        g_btns.addWidget(self.delete_img_btn)
-        gg.addLayout(g_btns)
+        g_btns_bottom.addWidget(self.open_folder_btn)
+        g_btns_bottom.addStretch()
+        g_btns_bottom.addWidget(self.delete_img_btn)
+        gg.addLayout(g_btns_bottom)
 
         rv.addWidget(gal_group)
         splitter.addWidget(right_panel)
@@ -315,6 +368,7 @@ class MainWindow(QMainWindow):
         self.edit_base_btn.clicked.connect(self._open_settings)
 
         self.search_edit.textChanged.connect(self._apply_character_filter)
+        self.hide_unique_chk.toggled.connect(self._apply_character_filter)
         self.char_list.currentRowChanged.connect(self._on_character_selected)
 
         self.cloth_custom_rb.toggled.connect(self._on_clothing_mode_toggled)
@@ -329,10 +383,12 @@ class MainWindow(QMainWindow):
         self.extra_notes_edit.editingFinished.connect(self._persist_quick_controls)
 
         self.generate_btn.clicked.connect(self._start_prompt_workflow)
+        self.gallery_tabs.currentChanged.connect(self._on_gallery_tab_changed)
         self.gallery_list.currentRowChanged.connect(self._on_gallery_item_selected)
         self.open_folder_btn.clicked.connect(self._open_portrait_folder)
-        self.refresh_gal_btn.clicked.connect(self._refresh_gallery)
+        self.refresh_gal_btn.clicked.connect(lambda _checked=False: self._refresh_gallery())
         self.png_info_btn.clicked.connect(self._show_selected_png_info)
+        self.variant_btn.clicked.connect(self._start_variant_workflow)
         self.reuse_seed_btn.clicked.connect(self._reuse_seed_from_selected_image)
         self.delete_img_btn.clicked.connect(self._delete_selected_image)
 
@@ -553,7 +609,7 @@ class MainWindow(QMainWindow):
 
         self.statusBar().showMessage(f"Parsing save file: {save_path.name} ...")
         self.char_count_label.setText("Loading characters...")
-        self.generate_btn.setEnabled(False)
+        self._set_generation_buttons_enabled(False)
 
         include_player = bool(self.config.data.get("include_player", True))
         age_offset = self.config.get_age_offset()
@@ -595,30 +651,63 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Character search & selection
     # ------------------------------------------------------------------
+    @staticmethod
+    def _format_character_list_text(char: CharacterRecord, has_portrait: bool) -> str:
+        species = format_subspecies(char.subspecies)
+        gender = format_gender_identity(char.gender_identity, char.femininity)
+        fem = femininity_descriptor(char.femininity)
+        icon_prefix = f"{PORTRAIT_INDICATOR_ICON} " if has_portrait else ""
+        line1 = f"{icon_prefix}{char.display_name}  —  {char.char_id}"
+        line2 = f"{species} | {gender} ({fem}) | {len(char.equipped_clothing)} item(s)"
+        return f"{line1}\n{line2}"
+
+    def _refresh_portrait_indicators_cache(self) -> None:
+        if not self._parsed_save:
+            self._chars_with_portraits = set()
+            return
+        game_root = self._current_game_root()
+        game_id = self._parsed_save.game_id or "default"
+        self._chars_with_portraits = get_characters_with_portraits(
+            game_root,
+            game_id,
+            (c.char_id for c in self._parsed_save.characters),
+        )
+
+    def _sync_character_portrait_indicator(self, char_id: str, has_portrait: bool) -> None:
+        if has_portrait:
+            self._chars_with_portraits.add(char_id)
+        else:
+            self._chars_with_portraits.discard(char_id)
+        for idx, c in enumerate(self._filtered_chars):
+            if c.char_id == char_id:
+                item = self.char_list.item(idx)
+                if item is not None:
+                    item.setText(self._format_character_list_text(c, has_portrait))
+                break
+
     def _apply_character_filter(self) -> None:
         if not self._parsed_save:
             self.char_list.clear()
             self._filtered_chars = []
+            self._chars_with_portraits = set()
             return
+        self._refresh_portrait_indicators_cache()
         prev_char_id = self._selected_char.char_id if self._selected_char is not None else None
         query = self.search_edit.text().strip().lower()
+        hide_unique = bool(self.hide_unique_chk.isChecked())
         chars = self._parsed_save.characters
+
+        filtered = [c for c in chars if not (hide_unique and c.is_unique_npc)]
         if query:
             terms = query.split()
-            filtered = [c for c in chars if all(t in c.search_blob() for t in terms)]
-        else:
-            filtered = list(chars)
+            filtered = [c for c in filtered if all(t in c.search_blob() for t in terms)]
 
         self._filtered_chars = filtered
         self.char_list.blockSignals(True)
         self.char_list.clear()
         for c in filtered:
-            species = format_subspecies(c.subspecies)
-            gender = format_gender_identity(c.gender_identity, c.femininity)
-            fem = femininity_descriptor(c.femininity)
-            line1 = f"{c.display_name}  —  {c.char_id}"
-            line2 = f"{species} | {gender} ({fem}) | {len(c.equipped_clothing)} item(s)"
-            item = QListWidgetItem(f"{line1}\n{line2}")
+            has_img = c.char_id in self._chars_with_portraits
+            item = QListWidgetItem(self._format_character_list_text(c, has_img))
             self.char_list.addItem(item)
 
         self.char_count_label.setText(f"Showing {len(filtered)} of {len(chars)} character(s)")
@@ -639,14 +728,14 @@ class MainWindow(QMainWindow):
             self.char_list.blockSignals(False)
             self._selected_char = None
             self.details_text.clear()
-            self.generate_btn.setEnabled(False)
+            self._set_generation_buttons_enabled(False)
             self._refresh_gallery()
 
     def _on_character_selected(self, row: int) -> None:
         if not (0 <= row < len(self._filtered_chars)):
             self._selected_char = None
             self.details_text.clear()
-            self.generate_btn.setEnabled(False)
+            self._set_generation_buttons_enabled(False)
             self._refresh_gallery()
             return
         char = self._filtered_chars[row]
@@ -657,8 +746,13 @@ class MainWindow(QMainWindow):
                 include_equipped_weapons=bool(self.include_weapons_chk.isChecked()),
             )
         )
-        self.generate_btn.setEnabled(True)
+        self._set_generation_buttons_enabled(True)
         self._refresh_gallery()
+
+    def _set_generation_buttons_enabled(self, enabled: bool) -> None:
+        allow = bool(enabled and self._selected_char is not None)
+        self.generate_btn.setEnabled(allow)
+        self.variant_btn.setEnabled(allow)
 
     # ------------------------------------------------------------------
     # Portrait path & gallery management
@@ -674,9 +768,87 @@ class MainWindow(QMainWindow):
             return self._parsed_save.save_path.parent
         return None
 
-    def _refresh_gallery(self) -> None:
+    def _active_gallery_category(self) -> str:
+        idx = self.gallery_tabs.currentIndex()
+        data = self.gallery_tabs.tabData(idx)
+        return str(data) if data else "all"
+
+    def _update_gallery_tab_counts(self) -> None:
+        counts = {"all": len(self._all_gallery_files), "clothed": 0, "partial": 0, "naked": 0}
+        for p in self._all_gallery_files:
+            cat = classify_portrait_filename(p)
+            if cat in counts:
+                counts[cat] += 1
+        base_labels = {"all": "All", "clothed": "Clothed", "partial": "Partial", "naked": "Naked"}
+        for idx in range(self.gallery_tabs.count()):
+            key = str(self.gallery_tabs.tabData(idx) or "all")
+            label = base_labels.get(key, key.capitalize())
+            cnt = counts.get(key, 0)
+            self.gallery_tabs.setTabText(idx, f"{label} ({cnt})" if self._all_gallery_files else label)
+
+    def _populate_gallery_for_active_tab(self, preserve_path: Optional[Path] = None) -> None:
+        cat = self._active_gallery_category()
+        if cat in {"clothed", "partial", "naked"}:
+            files = [p for p in self._all_gallery_files if classify_portrait_filename(p) == cat]
+        else:
+            files = list(self._all_gallery_files)
+
         self.gallery_list.blockSignals(True)
         self.gallery_list.clear()
+        self._gallery_files = files
+        for img_path in files:
+            pix = QPixmap(str(img_path))
+            icon = QIcon(pix.scaled(78, 108, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            item = QListWidgetItem(icon, img_path.name)
+            item.setToolTip(str(img_path))
+            self.gallery_list.addItem(item)
+        self.gallery_list.blockSignals(False)
+
+        if files:
+            target_row = 0
+            if preserve_path is not None:
+                for idx, p in enumerate(files):
+                    if p == preserve_path:
+                        target_row = idx
+                        break
+            self.gallery_list.setCurrentRow(target_row)
+            self._on_gallery_item_selected(target_row)
+        else:
+            self.preview_label.setPixmap(QPixmap())
+            self.delete_img_btn.setEnabled(False)
+            self.png_info_btn.setEnabled(False)
+            if not self._all_gallery_files:
+                self.preview_label.setText(
+                    "No existing portraits yet.\nGenerate one to create this folder automatically."
+                )
+            else:
+                self.preview_label.setText(f"No '{cat}' portraits in this character's folder.")
+            self._update_variant_button_state()
+
+    def _on_gallery_tab_changed(self, _index: int) -> None:
+        prev = self._selected_gallery_image_path()
+        self._populate_gallery_for_active_tab(preserve_path=prev)
+
+    def _update_variant_button_state(self) -> None:
+        img_path = self._selected_gallery_image_path()
+        if img_path is not None and classify_portrait_filename(img_path) == "naked":
+            self.variant_btn.setText("Create Clothed Variant")
+            self.variant_btn.setToolTip(
+                "Create a clothed variant from this naked portrait (reuses its seed, parameters, and pose/structure)."
+            )
+        else:
+            self.variant_btn.setText("Create Nude Variant")
+            self.variant_btn.setToolTip(
+                "Create a nude variant (from the selected portrait's seed/structure, "
+                "or a fresh nude portrait if no image is selected)."
+            )
+
+    def _refresh_gallery(self, select_path: Optional[Path] = None) -> None:
+        safe_select = select_path if isinstance(select_path, Path) else None
+        prev_selected = safe_select or self._selected_gallery_image_path()
+        self.gallery_list.blockSignals(True)
+        self.gallery_list.clear()
+        self._all_gallery_files = []
         self._gallery_files = []
         self.preview_label.setPixmap(QPixmap())
         self.preview_label.setText("No portrait selected")
@@ -688,6 +860,8 @@ class MainWindow(QMainWindow):
             self.folder_label.setText("Folder: —")
             self._active_portrait_dir = None
             self.gallery_list.blockSignals(False)
+            self._update_gallery_tab_counts()
+            self._update_variant_button_state()
             return
 
         game_root = self._current_game_root()
@@ -695,6 +869,8 @@ class MainWindow(QMainWindow):
             self.folder_label.setText("Folder: (Set Game Root Folder in Settings)")
             self._active_portrait_dir = None
             self.gallery_list.blockSignals(False)
+            self._update_gallery_tab_counts()
+            self._update_variant_button_state()
             return
 
         game_id = self._parsed_save.game_id or "default"
@@ -703,21 +879,14 @@ class MainWindow(QMainWindow):
         self.folder_label.setText(f"Folder: {portrait_dir}")
         self.open_folder_btn.setEnabled(portrait_dir.exists())
 
-        files = list_character_portraits(portrait_dir)
-        self._gallery_files = files
-        for img_path in files:
-            pix = QPixmap(str(img_path))
-            icon = QIcon(pix.scaled(78, 108, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-            item = QListWidgetItem(icon, img_path.name)
-            item.setToolTip(str(img_path))
-            self.gallery_list.addItem(item)
-
+        self._all_gallery_files = list_character_portraits(portrait_dir, category="all")
         self.gallery_list.blockSignals(False)
-        if files:
-            self.gallery_list.setCurrentRow(0)
-            self._on_gallery_item_selected(0)
-        else:
-            self.preview_label.setText("No existing portraits yet.\nGenerate one to create this folder automatically.")
+        self._sync_character_portrait_indicator(
+            self._selected_char.char_id,
+            bool(self._all_gallery_files),
+        )
+        self._update_gallery_tab_counts()
+        self._populate_gallery_for_active_tab(preserve_path=prev_selected)
 
     def _on_gallery_item_selected(self, row: int) -> None:
         if not (0 <= row < len(self._gallery_files)):
@@ -725,6 +894,7 @@ class MainWindow(QMainWindow):
             self.preview_label.setText("No portrait selected")
             self.delete_img_btn.setEnabled(False)
             self.png_info_btn.setEnabled(False)
+            self._update_variant_button_state()
             return
         img_path = self._gallery_files[row]
         pix = QPixmap(str(img_path))
@@ -740,12 +910,33 @@ class MainWindow(QMainWindow):
             self.preview_label.setPixmap(scaled)
         self.delete_img_btn.setEnabled(True)
         self.png_info_btn.setEnabled(True)
+        self._update_variant_button_state()
 
     def _selected_gallery_image_path(self) -> Optional[Path]:
         row = self.gallery_list.currentRow()
         if 0 <= row < len(self._gallery_files):
             return self._gallery_files[row]
         return None
+
+    @staticmethod
+    def _metadata_to_overrides(meta: Optional[GenerationMetadata]) -> Dict[str, Any]:
+        overrides: Dict[str, Any] = {}
+        if meta is None:
+            return overrides
+        if meta.seed is not None:
+            overrides["seed"] = meta.seed
+        if meta.sampler:
+            overrides["sampler"] = meta.sampler
+        if meta.scheduler:
+            overrides["scheduler"] = meta.scheduler
+        if meta.steps is not None:
+            overrides["steps"] = meta.steps
+        if meta.cfg_scale is not None:
+            overrides["cfg"] = meta.cfg_scale
+        if meta.width and meta.height:
+            overrides["width"] = meta.width
+            overrides["height"] = meta.height
+        return overrides
 
     def _show_selected_png_info(self) -> None:
         img_path = self._selected_gallery_image_path()
@@ -767,20 +958,9 @@ class MainWindow(QMainWindow):
         dlg.exec()
         if dlg.result_action == PngInfoDialog.ACTION_RETRY_GENERATION:
             self._last_prompt_source = f"PNG Info ({img_path.name})"
-            overrides: Dict[str, Any] = {}
-            if meta.seed is not None:
-                overrides["seed"] = meta.seed
-            if meta.sampler:
-                overrides["sampler"] = meta.sampler
-            if meta.scheduler:
-                overrides["scheduler"] = meta.scheduler
-            if meta.steps is not None:
-                overrides["steps"] = meta.steps
-            if meta.cfg_scale is not None:
-                overrides["cfg"] = meta.cfg_scale
-            if meta.width and meta.height:
-                overrides["width"] = meta.width
-                overrides["height"] = meta.height
+            self._pending_variant_context = None
+            self._last_workflow_retry_fn = self._start_prompt_workflow
+            overrides = self._metadata_to_overrides(meta)
             self._show_prompt_review(
                 positive_prompt=meta.positive_prompt,
                 negative_prompt=meta.negative_prompt,
@@ -838,6 +1018,12 @@ class MainWindow(QMainWindow):
         if not self._selected_char:
             return
         self._persist_quick_controls()
+        self._pending_review_negative = None
+        self._pending_review_overrides = None
+        self._pending_clothing_label = None
+        self._pending_variant_context = None
+        self._last_workflow_retry_fn = self._start_prompt_workflow
+
         char = self._selected_char
         prompt_cfg = self.config.data.get("prompt", {})
         style = self.config.get_style_by_key(str(prompt_cfg.get("style_key", "natural_english")))
@@ -866,7 +1052,7 @@ class MainWindow(QMainWindow):
                 race_prompts=race_prompts,
                 race_prompts_enabled=race_prompts_enabled,
             )
-            self.generate_btn.setEnabled(False)
+            self._set_generation_buttons_enabled(False)
             self.statusBar().showMessage("Requesting prompt refinement from local LLM...")
             self._llm_worker = LlmRefineWorker(
                 llm_cfg=dict(self.config.data.get("llm", {})),
@@ -894,20 +1080,257 @@ class MainWindow(QMainWindow):
             self._last_prompt_source = "Direct (No LLM)"
             self._show_prompt_review(direct)
 
+    def _start_variant_workflow(self) -> None:
+        """Build a Nude Variant (from clothed/partial or no selection) or Clothed Variant (from naked)."""
+        if not self._selected_char:
+            return
+        self._persist_quick_controls()
+        char = self._selected_char
+        prompt_cfg = self.config.data.get("prompt", {})
+        style = self.config.get_style_by_key(str(prompt_cfg.get("style_key", "natural_english")))
+        clothing_mode = str(prompt_cfg.get("clothing_mode", "equipped"))
+        custom_clothes = str(prompt_cfg.get("custom_clothes", ""))
+        quality_style = str(prompt_cfg.get("quality_style", ""))
+        quality_placement = str(prompt_cfg.get("quality_placement", "prefix"))
+        include_exposed_genitals = bool(prompt_cfg.get("include_exposed_genitals", False))
+        include_equipped_weapons = bool(prompt_cfg.get("include_equipped_weapons", False))
+        race_prompts_enabled = bool(prompt_cfg.get("race_prompts_enabled", True))
+        race_prompts = self.config.get_race_prompts()
+        extra_notes = str(prompt_cfg.get("extra_notes", ""))
+        base_prompt = str(prompt_cfg.get("base_prompt", DEFAULT_BASE_PROMPT))
+
+        selected_img = self._selected_gallery_image_path()
+        is_clothed_variant = (
+            selected_img is not None and classify_portrait_filename(selected_img) == "naked"
+        )
+        meta = read_image_metadata(selected_img) if selected_img is not None else None
+        copied_overrides = self._metadata_to_overrides(meta) if selected_img is not None else None
+        copied_neg = meta.negative_prompt if (meta is not None and meta.negative_prompt) else None
+        ref_positive = (meta.positive_prompt or "").strip() if meta is not None else ""
+
+        self._last_workflow_retry_fn = self._start_variant_workflow
+
+        if not is_clothed_variant:
+            # --- CREATE NUDE VARIANT ---
+            naked_char = make_naked_character_copy(char)
+            self._pending_variant_context = {"mode": "naked"}
+            self._pending_clothing_label = "Nude Variant (No Gear)"
+            if self.llm_toggle.isChecked():
+                if selected_img is not None and ref_positive:
+                    sys_prompt, usr_prompt = build_llm_variant_rewrite_messages(
+                        char=char,
+                        reference_prompt=ref_positive,
+                        variant_target="naked",
+                        base_prompt=base_prompt,
+                        style=style,
+                        clothing_mode="equipped",
+                        custom_clothes="",
+                        quality_style=quality_style,
+                        extra_notes=extra_notes,
+                        include_exposed_genitals=True,
+                        include_equipped_weapons=include_equipped_weapons,
+                        race_prompts=race_prompts,
+                        race_prompts_enabled=race_prompts_enabled,
+                    )
+                    self._pending_review_overrides = copied_overrides or None
+                    self._pending_review_negative = copied_neg
+                    self.statusBar().showMessage(
+                        f"Rewriting '{selected_img.name}' into a nude variant via LLM..."
+                    )
+                else:
+                    # No image selected (or selected image had no prompt metadata): standard naked generation
+                    sys_prompt, usr_prompt = build_llm_messages(
+                        char=naked_char,
+                        base_prompt=base_prompt,
+                        style=style,
+                        clothing_mode="equipped",
+                        custom_clothes="",
+                        quality_style=quality_style,
+                        extra_notes=extra_notes,
+                        include_exposed_genitals=True,
+                        include_equipped_weapons=include_equipped_weapons,
+                        race_prompts=race_prompts,
+                        race_prompts_enabled=race_prompts_enabled,
+                    )
+                    self._pending_review_overrides = copied_overrides if selected_img is not None else None
+                    self._pending_review_negative = copied_neg if selected_img is not None else None
+                    self.statusBar().showMessage("Requesting nude portrait prompt from LLM...")
+
+                self._set_generation_buttons_enabled(False)
+                self._llm_worker = LlmRefineWorker(
+                    llm_cfg=dict(self.config.data.get("llm", {})),
+                    system_prompt=sys_prompt,
+                    user_prompt=usr_prompt,
+                    parent=self,
+                )
+                self._llm_worker.finished_prompt.connect(self._on_llm_prompt_ready)
+                self._llm_worker.failed.connect(self._on_llm_failed)
+                self._llm_worker.start()
+            else:
+                direct = build_direct_prompt(
+                    char=naked_char,
+                    style=style,
+                    clothing_mode="equipped",
+                    custom_clothes="",
+                    quality_style=quality_style,
+                    quality_placement=quality_placement,
+                    extra_notes=extra_notes,
+                    include_exposed_genitals=True,
+                    include_equipped_weapons=include_equipped_weapons,
+                    race_prompts=race_prompts,
+                    race_prompts_enabled=race_prompts_enabled,
+                )
+                self._last_prompt_source = (
+                    f"Direct Nude Variant ({selected_img.name})"
+                    if selected_img is not None
+                    else "Direct Nude Variant"
+                )
+                self._show_prompt_review(
+                    direct,
+                    negative_prompt=copied_neg if selected_img is not None else None,
+                    param_overrides=copied_overrides if selected_img is not None else None,
+                    clothing_label_override="Nude Variant (No Gear)",
+                )
+            return
+
+        # --- CREATE CLOTHED VARIANT (from selected naked* image) ---
+        is_custom_active = (clothing_mode == "custom" and bool(custom_clothes.strip()))
+        has_body_gear = character_has_body_clothing(char)
+        needs_outfit_prompt = (not is_custom_active) and (not has_body_gear)
+        self._pending_variant_context = {"mode": "clothed"}
+
+        if self.llm_toggle.isChecked():
+            eff_mode = clothing_mode
+            eff_custom = custom_clothes
+            cloth_lbl = "Clothed Variant (Custom Outfit)" if is_custom_active else "Clothed Variant (Equipped)"
+
+            if needs_outfit_prompt:
+                outfit_dlg = CustomOutfitPromptDialog(char.display_name, parent=self)
+                if outfit_dlg.exec() != CustomOutfitPromptDialog.DialogCode.Accepted:
+                    self.statusBar().showMessage("Clothed variant cancelled.")
+                    return
+                eff_mode = "custom"
+                eff_custom = outfit_dlg.custom_outfit
+                cloth_lbl = "Clothed Variant (Custom Outfit)"
+
+            self._pending_clothing_label = cloth_lbl
+            self._pending_review_overrides = copied_overrides or None
+            self._pending_review_negative = copied_neg
+
+            if ref_positive:
+                sys_prompt, usr_prompt = build_llm_variant_rewrite_messages(
+                    char=char,
+                    reference_prompt=ref_positive,
+                    variant_target="clothed",
+                    base_prompt=base_prompt,
+                    style=style,
+                    clothing_mode=eff_mode,
+                    custom_clothes=eff_custom,
+                    quality_style=quality_style,
+                    extra_notes=extra_notes,
+                    include_exposed_genitals=include_exposed_genitals,
+                    include_equipped_weapons=include_equipped_weapons,
+                    race_prompts=race_prompts,
+                    race_prompts_enabled=race_prompts_enabled,
+                )
+                self.statusBar().showMessage(
+                    f"Rewriting '{selected_img.name}' into a clothed variant via LLM..."
+                )
+            else:
+                sys_prompt, usr_prompt = build_llm_messages(
+                    char=char,
+                    base_prompt=base_prompt,
+                    style=style,
+                    clothing_mode=eff_mode,
+                    custom_clothes=eff_custom,
+                    quality_style=quality_style,
+                    extra_notes=extra_notes,
+                    include_exposed_genitals=include_exposed_genitals,
+                    include_equipped_weapons=include_equipped_weapons,
+                    race_prompts=race_prompts,
+                    race_prompts_enabled=race_prompts_enabled,
+                )
+                self.statusBar().showMessage("Requesting clothed portrait prompt from LLM...")
+
+            self._set_generation_buttons_enabled(False)
+            self._llm_worker = LlmRefineWorker(
+                llm_cfg=dict(self.config.data.get("llm", {})),
+                system_prompt=sys_prompt,
+                user_prompt=usr_prompt,
+                parent=self,
+            )
+            self._llm_worker.finished_prompt.connect(self._on_llm_prompt_ready)
+            self._llm_worker.failed.connect(self._on_llm_failed)
+            self._llm_worker.start()
+        else:
+            start_edit = False
+            if needs_outfit_prompt:
+                QMessageBox.warning(
+                    self,
+                    "Character Is Naked by Default",
+                    f"{char.display_name} currently has no body clothing equipped in this save "
+                    "(naked, or only wearing head/hair/neck accessories).\n\n"
+                    "Please edit the prompt manually in the Review Portrait Prompt window to add "
+                    "clothing — otherwise the same naked image will be generated again.",
+                )
+                start_edit = True
+
+            direct = build_direct_prompt(
+                char=char,
+                style=style,
+                clothing_mode=clothing_mode,
+                custom_clothes=custom_clothes,
+                quality_style=quality_style,
+                quality_placement=quality_placement,
+                extra_notes=extra_notes,
+                include_exposed_genitals=include_exposed_genitals,
+                include_equipped_weapons=include_equipped_weapons,
+                race_prompts=race_prompts,
+                race_prompts_enabled=race_prompts_enabled,
+            )
+            self._last_prompt_source = f"Direct Clothed Variant ({selected_img.name})"
+            self._show_prompt_review(
+                direct,
+                negative_prompt=copied_neg,
+                param_overrides=copied_overrides or None,
+                clothing_label_override="Clothed Variant",
+                start_editing=start_edit,
+            )
+
     def _on_llm_prompt_ready(self, llm_text: str) -> None:
-        self.generate_btn.setEnabled(self._selected_char is not None)
+        self._set_generation_buttons_enabled(True)
         prompt_cfg = self.config.data.get("prompt", {})
         quality_style = str(prompt_cfg.get("quality_style", ""))
         quality_placement = str(prompt_cfg.get("quality_placement", "prefix"))
         # Only wrap Q&A if the user provided one (otherwise fallback instruction let LLM include them).
         final_prompt = apply_quality_placement(llm_text, quality_style, quality_placement)
         provider = self.config.data.get("llm", {}).get("provider", "openai")
-        self._last_prompt_source = f"LLM ({provider})"
+        if self._pending_variant_context:
+            v_mode = str(self._pending_variant_context.get("mode", "variant")).capitalize()
+            self._last_prompt_source = f"LLM {v_mode} Variant ({provider})"
+        else:
+            self._last_prompt_source = f"LLM ({provider})"
+
+        neg_override = self._pending_review_negative
+        param_overrides = self._pending_review_overrides
+        cloth_override = self._pending_clothing_label
+        self._pending_review_negative = None
+        self._pending_review_overrides = None
+        self._pending_clothing_label = None
+
         self.statusBar().showMessage(f"Prompt received from LLM ({provider}) — awaiting user review.")
-        self._show_prompt_review(final_prompt)
+        self._show_prompt_review(
+            final_prompt,
+            negative_prompt=neg_override,
+            param_overrides=param_overrides,
+            clothing_label_override=cloth_override,
+        )
 
     def _on_llm_failed(self, err: str) -> None:
-        self.generate_btn.setEnabled(self._selected_char is not None)
+        self._set_generation_buttons_enabled(True)
+        self._pending_review_negative = None
+        self._pending_review_overrides = None
+        self._pending_clothing_label = None
         self.statusBar().showMessage(f"LLM failed: {err}")
         QMessageBox.warning(
             self,
@@ -1017,12 +1440,18 @@ class MainWindow(QMainWindow):
         positive_prompt: str,
         negative_prompt: Optional[str] = None,
         param_overrides: Optional[Dict[str, Any]] = None,
+        clothing_label_override: Optional[str] = None,
+        start_editing: bool = False,
     ) -> None:
         if not self._selected_char:
             return
         prompt_cfg = self.config.data.get("prompt", {})
         style = self.config.get_style_by_key(str(prompt_cfg.get("style_key", "natural_english")))
-        clothing_label = "Custom Clothes" if prompt_cfg.get("clothing_mode") == "custom" else "Equipped Clothes"
+        clothing_label = (
+            clothing_label_override
+            if clothing_label_override
+            else ("Custom Clothes" if prompt_cfg.get("clothing_mode") == "custom" else "Equipped Clothes")
+        )
         qa = str(prompt_cfg.get("quality_style", "")).strip()
         placement = str(prompt_cfg.get("quality_placement", "prefix")).capitalize()
         quality_note = (
@@ -1048,12 +1477,14 @@ class MainWindow(QMainWindow):
             provider_label=provider_label,
             provider_capabilities=caps,
             gen_params=gen_params,
+            start_editing=start_editing,
             parent=self,
         )
         dlg.exec()
 
         if dlg.result_action == PromptReviewDialog.ACTION_RETRY:
-            self._start_prompt_workflow()
+            retry_fn = self._last_workflow_retry_fn or self._start_prompt_workflow
+            retry_fn()
             return
         if dlg.result_action == PromptReviewDialog.ACTION_ACCEPT:
             self._start_image_generation(
@@ -1062,6 +1493,7 @@ class MainWindow(QMainWindow):
                 generation_overrides=dlg.generation_overrides,
             )
             return
+        self._pending_variant_context = None
         self.statusBar().showMessage("Prompt review cancelled — no image generated.")
 
     def _start_image_generation(
@@ -1091,7 +1523,40 @@ class MainWindow(QMainWindow):
         backend_cfg = self._apply_generation_overrides(provider, base_backend_cfg, generation_overrides)
         loras = self.config.get_loras() if provider == "a1111" else []
 
-        self.generate_btn.setEnabled(False)
+        # Determine Lilith's Throne filename prefix (clothed/partial/naked) + optional #preg tag
+        prompt_cfg = self.config.data.get("prompt", {})
+        clothing_mode = str(prompt_cfg.get("clothing_mode", "equipped"))
+        custom_clothes = str(prompt_cfg.get("custom_clothes", ""))
+        include_genitals = bool(prompt_cfg.get("include_exposed_genitals", False))
+
+        variant_mode = (self._pending_variant_context or {}).get("mode", "")
+        if variant_mode == "naked":
+            has_clothes = False
+            has_exposed_genitals = True
+        elif variant_mode == "clothed":
+            has_clothes = True
+            has_exposed_genitals = False
+        else:
+            has_clothes = (
+                bool(custom_clothes.strip())
+                if clothing_mode == "custom"
+                else character_has_body_clothing(self._selected_char)
+            )
+            vis = check_genital_visibility(
+                self._selected_char,
+                clothing_mode=clothing_mode,
+                custom_clothes=custom_clothes,
+            )
+            has_exposed_genitals = bool(include_genitals and (vis.any_exposed or vis.groin_exposed))
+
+        fn_prefix, fn_tag_suffix = determine_portrait_filename_parts(
+            positive_prompt=positive_prompt,
+            has_clothes=has_clothes,
+            has_exposed_genitals=has_exposed_genitals,
+        )
+        self._pending_variant_context = None
+
+        self._set_generation_buttons_enabled(False)
         self.statusBar().showMessage(
             f"Generating portrait for {self._selected_char.display_name} via {provider}..."
         )
@@ -1104,6 +1569,8 @@ class MainWindow(QMainWindow):
             game_id=self._parsed_save.game_id or "default",
             character_id=self._selected_char.char_id,
             loras=loras,
+            filename_prefix=fn_prefix,
+            filename_tag_suffix=fn_tag_suffix,
             parent=self,
         )
         self._img_worker.finished_image.connect(self._on_image_saved)
@@ -1111,12 +1578,12 @@ class MainWindow(QMainWindow):
         self._img_worker.start()
 
     def _on_image_saved(self, saved_path: str) -> None:
-        self.generate_btn.setEnabled(self._selected_char is not None)
+        self._set_generation_buttons_enabled(True)
         self.statusBar().showMessage(f"Portrait saved: {saved_path}")
-        self._refresh_gallery()
+        self._refresh_gallery(select_path=Path(saved_path))
 
     def _on_image_failed(self, err: str) -> None:
-        self.generate_btn.setEnabled(self._selected_char is not None)
+        self._set_generation_buttons_enabled(True)
         self.statusBar().showMessage(f"Image generation failed: {err}")
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Critical)

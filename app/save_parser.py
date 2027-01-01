@@ -400,6 +400,7 @@ def _parse_body(body: ET.Element, record: CharacterRecord) -> None:
     arm = body.find("arm")
     if arm is not None:
         record.arm_type = _attr_str(arm, "type", "HUMAN")
+        record.arm_rows = _attr_int(arm, "rows", 1)
 
     torso = body.find("torso")
     if torso is not None:

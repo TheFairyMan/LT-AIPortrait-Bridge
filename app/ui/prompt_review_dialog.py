@@ -47,6 +47,7 @@ class PromptReviewDialog(QDialog):
         provider_label: str = "",
         provider_capabilities: Optional[Dict[str, bool]] = None,
         gen_params: Optional[Dict[str, Any]] = None,
+        start_editing: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -255,6 +256,9 @@ class PromptReviewDialog(QDialog):
         self.retry_btn.clicked.connect(self._on_retry)
         self.cancel_btn.clicked.connect(self._on_cancel)
 
+        if start_editing:
+            self.edit_btn.setChecked(True)
+
     def _toggle_edit(self, checked: bool) -> None:
         self._is_editing = checked
         self.pos_edit.setReadOnly(not checked)
@@ -312,3 +316,56 @@ class PromptReviewDialog(QDialog):
             out["width"] = int(self.width_spin.value())
             out["height"] = int(self.height_spin.value())
         return out
+
+
+class CustomOutfitPromptDialog(QDialog):
+    """Modal dialog requesting a Custom Outfit when creating a clothed variant for a naked NPC."""
+
+    def __init__(self, character_name: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Custom Outfit Required — {character_name}")
+        self.setSizeGripEnabled(True)
+        self.resize(520, 220)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        info = QLabel(
+            f"<b>{character_name}</b> currently has no body clothing equipped in this save "
+            "(naked, or only wearing head/hair/neck accessories).\n\n"
+            "Enter the outfit you would like the LLM to dress them in while keeping the same "
+            "pose and structure from the selected naked portrait:"
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        outfit_label = QLabel("Custom Outfit:")
+        layout.addWidget(outfit_label)
+
+        self.outfit_edit = QLineEdit()
+        self.outfit_edit.setPlaceholderText(
+            "e.g., white button-up shirt, pleated dark skirt, black stockings, leather shoes..."
+        )
+        layout.addWidget(self.outfit_edit)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.cancel_btn = QPushButton("Cancel")
+        self.send_btn = QPushButton("Send")
+        self.send_btn.setObjectName("primaryButton")
+        self.send_btn.setEnabled(False)
+        self.send_btn.setDefault(True)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.send_btn)
+        layout.addLayout(btn_row)
+
+        self.outfit_edit.textChanged.connect(self._on_text_changed)
+        self.send_btn.clicked.connect(self.accept)
+        self.cancel_btn.clicked.connect(self.reject)
+
+    def _on_text_changed(self, text: str) -> None:
+        self.send_btn.setEnabled(bool(text.strip()))
+
+    @property
+    def custom_outfit(self) -> str:
+        return self.outfit_edit.text().strip()

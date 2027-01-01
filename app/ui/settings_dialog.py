@@ -639,7 +639,7 @@ class SettingsDialog(QDialog):
         self.llm_top_p_spin.setValue(float(llm_cfg.get("top_p", 0.9)))
 
         self.llm_max_tokens_spin = QSpinBox()
-        self.llm_max_tokens_spin.setRange(32, 4096)
+        self.llm_max_tokens_spin.setRange(32, 16384)
         self.llm_max_tokens_spin.setValue(int(llm_cfg.get("max_tokens", 1024)))
 
         self.llm_reasoning_combo = QComboBox()
@@ -678,7 +678,7 @@ class SettingsDialog(QDialog):
         reasoning_row.addWidget(self.llm_reasoning_info_label)
 
         self.llm_timeout_spin = QSpinBox()
-        self.llm_timeout_spin.setRange(5, 300)
+        self.llm_timeout_spin.setRange(5, 2000)
         self.llm_timeout_spin.setValue(int(llm_cfg.get("timeout_seconds", 300)))
 
         pmf.addRow("", self.llm_use_default_sampling_chk)

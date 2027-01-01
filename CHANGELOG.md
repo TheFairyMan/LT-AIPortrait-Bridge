@@ -5,6 +5,73 @@ All notable codebase updates to **LT-AIPortrait-Bridge** are documented here.
 
 ---
 
+## [v1.11] — 2027-01-01
+
+### Added
+- **Modular portrait-existence helpers & `🖼️` character list indicator** (`app/portrait_manager.py`, `app/ui/main_window.py`):
+  - Added `has_character_portraits()`, `character_has_portraits()`, and batch `get_characters_with_portraits()` helpers for UI display and future batch generation.
+  - Prepends `🖼️ ` before a character's name in the **Characters** list whenever that character already has at least one saved portrait, updating live when portraits are saved, deleted, or refreshed.
+- **Modular unique NPC check & `Hide Unique` filter checkbox** (`app/models.py`, `app/ui/main_window.py`):
+  - Added `is_unique_npc_id()` and `CharacterRecord.is_unique_npc` detecting pre-made Lilith's Throne unique NPCs (`-1,<Name>`).
+  - Added a **`Hide Unique`** checkbox on the right side of the `"Showing X of Y character(s)"` header above the **Characters** list to hide all `-1,<Name>` unique NPCs on demand.
+
+### Fixed / Improved
+- **Prevented duplicate `Quality & Art Style` on LLM / variant rewrites** (`app/prompt_builder.py`):
+  - Added normalized whole-block edge matching (`has_quality_block_at_edge()`, `_strip_matching_quality_edge()`) tolerant of duplicate commas (e.g. `,,` vs `,`) and spacing.
+  - Strips matching leading/trailing `Quality & Art Style` (and `<lora:...>`) before sending reference prompts to the LLM, reminds the LLM not to echo quality tags when provided separately, and guards `apply_quality_placement()` (checking prefix or postfix according to placement) so an already-present whole quality block is never attached a second time (while skipping the check when `Quality & Art Style` is blank).
+- **Raised LLM Settings caps** (`app/ui/settings_dialog.py`):
+  - Increased **`Max Tokens`** cap from `4096` to **`16384`** (16k) and **`Timeout (s)`** cap from `300` to **`2000`** seconds for heavy reasoning models.
+- **Unit tests** (`tests/test_variants_and_naming.py`): Added coverage for prefix/postfix quality deduplication (including `,,` normalization and partial-match edge cases), `16384` / `2000` spinbox caps, portrait-existence helpers, `🖼️` indicator, `is_unique_npc_id`, and `Hide Unique` filtering.
+
+---
+
+## [v1.10] — 2026-12-31
+
+### Fixed / Improved
+- **Demon, Imp, Alpha-Imp & Angel skin covering resolution (`DEMON_COMMON`, `ANGEL`, legacy `IMP`)** (`app/prompt_builder.py`):
+  - Fixed `_find_skin_covering()` to recognize `MAIN_SKIN` covering keys without `_SKIN` in their name (`DEMON_COMMON`, `ANGEL`, and legacy `IMP` → `DEMON_COMMON`), restoring missing skin colours for Demons, Imps, Alpha-Imps, and Angels in both Character Details and prompts.
+  - Added `_format_skin_description()` so skin coverings respect `pattern` (`NONE` uses `c1` only and ignores leftover `c2`; `FRECKLED`/`FRECKLED_FACE` adds `freckles`; two-colour patterns like `SPOTTED`/`STRIPED`/`MARKED` include `c2` cleanly).
+- **Elemental / non-FLESH body material colours** (`app/prompt_builder.py`):
+  - Resolves `<MATERIAL>_MAIN_SKIN` (e.g., `STONE_MAIN_SKIN`, `FIRE_MAIN_SKIN`, `RUBBER_MAIN_SKIN`) for non-FLESH characters so elementals and artificial bodies include their actual colour (e.g., `grey stone body`).
+- **Prevented stray `DEMON_FEATHER` / `HORSE_HAIR` leakage & improved modded coat matching** (`app/prompt_builder.py`):
+  - Extended `_find_part_covering()` and `_format_coat_label()` to match modded extended/camelCase coverings such as `charisma_spider_chitinSmooth` (`black smooth spider chitin`) and removed the blind fallback in `_find_morph_coat_coverings()` so unused template coverings like `DEMON_FEATHER` never leak onto half-demons (such as Yui) or demons without feathered wings.
+- **Demon / Imp / Angel anatomy & multi-arm parsing** (`app/models.py`, `app/save_parser.py`, `app/prompt_builder.py`):
+  - Added `<arm rows="..."/>` (`arm_rows`) parsing so multi-armed characters report accurate arm counts (e.g., `4 arms` on Lunexis, `6 black spider arms` on Yui).
+  - Formatted `DEMON_COMMON` and `ANGEL` ears as `pointed demon ears` / `pointed angel ears`, omitted redundant human-looking `demon common face` / `angel face`, resolved `ANTLERS` / `REINDEER_RACK` using `ANTLER` coverings without duplicate `antlers horns`, mapped `DEMON_COMMON`/`DEMON_HAIR_TIP`/`DEMON_TAPERED` tails and `DEMON_FEATHERED`/`DEMON_COMMON`/`ANGEL` wings to their exact LT coverings and descriptions, and recognized animalistic demonic legs (`DEMON_HORSE_HOOFED`, `DEMON_HOOFED`, `DEMON_SNAKE`, `DEMON_SPIDER`, etc.).
+- **Unit tests** (`tests/test_variants_and_naming.py`): Added tests covering `DEMON_COMMON`/`ANGEL` skin (including `c2` pattern gating), Demon/Imp anatomy parts, multi-arm parsing, modded `charisma_spider_chitinSmooth` without `DEMON_FEATHER` leakage, elemental material colours, and live QuickSave regression checks.
+
+---
+
+## [v1.09] — 2026-12-31
+
+### Added
+- **Lilith's Throne artwork naming convention & `#preg` tag support** (`app/portrait_manager.py`, `app/ui/workers.py`, `app/ui/main_window.py`):
+  - Saves portraits into the character's ID-based folder (`data/images/<game_id>/characters/<character_id>/`) using Lilith's Throne's native visibility prefixes with sequential numbering (`clothed1.png`, `clothed2.png`, `partial1.png`, `naked1.png`) so the game applies clothed/naked relationship locks automatically without overwriting existing images.
+  - Appends `#preg` after the numeric index (e.g., `clothed1#preg.png`, `naked2#preg.png`) whenever `"pregnant"` appears in the positive prompt.
+  - Added `classify_portrait_filename()`, `determine_portrait_filename_parts()`, natural numeric sorting (`1, 2, ..., 10`), and category filtering in `list_character_portraits()`.
+- **Gallery filter tabs** (`app/ui/main_window.py`):
+  - Added `All`, `Clothed`, `Partial`, and `Naked` filter tabs (with live per-category counts) right above the portrait gallery browser, displaying portraits in natural numeric sequence.
+- **Dynamic `Create Nude Variant` / `Create Clothed Variant` workflow** (`app/ui/main_window.py`, `app/ui/prompt_review_dialog.py`, `app/prompt_builder.py`):
+  - Added a variant button beside **PNG Info** whose label automatically flips between **`Create Nude Variant`** (no selection, `clothed*`, or `partial*`) and **`Create Clothed Variant`** (when a `naked*` portrait is selected).
+  - Reuses the selected portrait's saved metadata (seed, sampler, scheduler, steps, CFG, size, negative prompt) and adds `build_llm_variant_rewrite_messages()` in LLM mode so the LLM rewrites only the clothing/nudity state while preserving pose, framing, lighting, background, and prompt structure.
+  - When creating a clothed variant for a character with no body clothing equipped (empty or only `NECK`/`HAIR`/`HEAD` accessories) while in `Equipped Clothes` mode:
+    - **LLM Mode**: opens `CustomOutfitPromptDialog` (`Send` button disabled until an outfit is typed) and sends that custom outfit to the LLM rewrite.
+    - **Direct Mode**: displays a warning that the character is naked by default and opens **Review Portrait Prompt** directly in edit mode (`start_editing=True`) with the copied metadata.
+- **Genitalless / Doll anatomy support** (`app/prompt_builder.py`, `app/config_store.py`, `config/default_settings.json`):
+  - Detects genitalless doll/neuter characters (`_is_doll_or_genitalless`) and emits explicit smooth-crotch anatomy (`smooth crotch, featureless crotch, no genitals, ken doll anatomy` in tag mode; smooth featureless crotch guidance in LLM mode) plus `flat smooth chest, no breasts, nippleless` for uncovered flat-chested dolls, and surfaces doll status in the disambiguation panel.
+
+### Fixed / Improved
+- **Futanari & genital tagging adherence** (`app/prompt_builder.py`, `app/config_store.py`, `config/default_settings.json`):
+  - Removed the weak `"exposed "` prefix from genital descriptions and separated base organ, size, girth, and non-human type cleanly (`penis, small penis`, `<species> penis`, `pussy` in tag mode / `vagina` in prose) so LLMs don't compress sizes away and Danbooru-trained models (such as Anima) adhere reliably.
+  - Added `full-package futanari` automatically when a futanari/hermaphrodite character has both penis and vagina uncovered.
+- **Exposed stomach / midriff adherence** (`app/prompt_builder.py`):
+  - Added `_is_stomach_exposed()` to emit `bare stomach, navel` in Direct Mode and a dedicated per-character `Exposed Torso / Stomach Rule` in LLM Mode whenever the character is naked or wearing stomach-exposing attire.
+- **GenitalVisibility `any_exposed` property & helper deduplication** (`app/prompt_builder.py`): Added `GenitalVisibility.any_exposed` property (fixing `AttributeError` when accepting a prompt in `_start_image_generation`) and consolidated duplicate `character_has_body_clothing` / `make_naked_character_copy` / `strip_quality_from_prompt` helpers.
+- **Updated all 3 built-in default LLM base prompts** (`app/config_store.py`, `config/default_settings.json`) to enforce separated genital sizing/types, `full-package futanari`, and smooth doll anatomy.
+- **Unit tests** (`tests/test_variants_and_naming.py`, `tests/test_genitals_and_visibility.py`, `tests/test_png_metadata_and_furry.py`): Added full test coverage for futanari/stomach/doll prompts, LT naming & `#preg` detection, natural numeric sorting, variant rewrite messages, `CustomOutfitPromptDialog`, gallery tabs, dynamic variant button flipping, and Direct/LLM variant flows.
+
+---
+
 ## [v1.08] — 2026-12-31
 
 ### Added

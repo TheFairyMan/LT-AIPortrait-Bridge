@@ -58,8 +58,13 @@ DEFAULT_BASE_PROMPT = (
     "image generator renders them accurately instead of morphing or omitting them. "
     "Include weapons ONLY if listed under Equipped Weapons or explicitly requested in Extra Notes.\n"
     "Rules:\n"
-    "- Mention genitals ONLY if explicitly listed in the provided data as exposed/visible AND visible within "
-    "the intended portrait framing; never invent or force genitals when covered by clothing/underwear.\n"
+    "- Mention genitals ONLY if explicitly listed in the provided data as uncovered/visible AND visible within "
+    "the intended portrait framing; never invent or force genitals when covered by clothing/underwear. "
+    "When genitals ARE uncovered, do NOT compress them into just 'exposed penis' or 'exposed vagina' — separate "
+    "the base organ, exact size, and any non-human anatomy cleanly (e.g., 'penis, small penis' or 'pussy'; include "
+    "'full-package futanari' when a futanari character has both penis and vagina uncovered). If the character has "
+    "NO genitals (doll/neuter) and the groin is uncovered, explicitly describe a smooth, featureless crotch with "
+    "no genitals (e.g., 'smooth crotch, featureless crotch, no genitals, ken doll anatomy').\n"
     "- Treat any raw cm lengths, cup sizes, or 'girly/womanly/manly hips' marked '(ref: ...)' strictly as "
     "reference only — do NOT output them verbatim.\n"
     "- Output ONLY the final character prompt text with no preamble, labels, explanations, or markdown.\n"
@@ -98,7 +103,10 @@ BUILTIN_BASE_PROMPTS: List[Dict[str, Any]] = [
             "unless displaced/open/visible; honor missing/empty slots (never invent clothing), mention exposed "
             "human body parts when uncovered (e.g. bare stomach/midriff, bare limbs, barefoot when unshod/nude), "
             "and include weapons ONLY if listed. "
-            "Mention genitals ONLY when explicitly listed as exposed/visible and within portrait framing.\n"
+            "Mention genitals ONLY when explicitly listed as uncovered/visible and within portrait framing — never "
+            "compress into just 'exposed penis' or 'exposed vagina' (keep base organ, size, and non-human type "
+            "separate, include 'full-package futanari' for dual-genital futanari, and output 'smooth crotch, "
+            "featureless crotch, no genitals, ken doll anatomy' when a genitalless doll's groin is uncovered).\n"
             "Output ONLY the prompt tags with no commentary or quality/art-style tags unless instructed below."
         ),
     },
@@ -123,7 +131,9 @@ BUILTIN_BASE_PROMPTS: List[Dict[str, Any]] = [
             "while honoring any displaced states, missing/empty slots, mentioning uncovered human body parts clearly "
             "(such as bare stomach/midriff, bare arms/legs, and barefoot human feet when unshod or nude), and "
             "including weapons ONLY if explicitly listed. "
-            "Only describe genitals if explicitly listed as exposed and visible in the portrait framing.\n"
+            "Only describe genitals if explicitly listed as uncovered and visible in the portrait framing — preserve "
+            "their exact size and any non-human anatomy rather than collapsing them into generic words, and explicitly "
+            "describe a smooth featureless crotch with no genitals when a genitalless doll's groin is uncovered.\n"
             "Output ONLY the prompt text with no preamble or quality/art-style tags unless instructed below."
         ),
     },

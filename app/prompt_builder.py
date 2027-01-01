@@ -12,6 +12,7 @@ LLM to include appropriate quality/art-style tags itself.
 """
 from __future__ import annotations
 
+from copy import copy as shallow_copy
 from dataclasses import dataclass, field
 import re
 from typing import Dict, List, Optional, Set, Tuple
@@ -198,6 +199,125 @@ _CUSTOM_EXPOSED_KEYWORDS = (
 )
 
 
+_CUSTOM_STOMACH_EXPOSED_KEYWORDS = (
+    "nude",
+    "naked",
+    "topless",
+    "bikini",
+    "crop top",
+    "croptop",
+    "crop-top",
+    "cropped",
+    "midriff",
+    "bare stomach",
+    "bare belly",
+    "swimsuit",
+    "bra only",
+    "lingerie",
+)
+
+# Slots considered head/neck-only accessories (do NOT count as body clothing for Clothed Variant checks).
+_ACCESSORY_ONLY_SLOTS = {"NECK", "HAIR", "HEAD"}
+_LORA_TAG_RE = re.compile(r"\s*,?\s*<lora:[^>]+>\s*,?\s*", re.IGNORECASE)
+_DOLL_GENDER_KEYWORDS = ("DOLL", "MANNEQUIN", "NEUTER")
+
+
+def character_has_body_clothing(char: CharacterRecord) -> bool:
+    """True when the character has equipped gear beyond NECK/HAIR/HEAD accessories."""
+    return any(
+        (item.slot or "").strip().upper() not in _ACCESSORY_ONLY_SLOTS
+        for item in char.equipped_clothing
+    )
+
+
+def make_naked_character_copy(char: CharacterRecord) -> CharacterRecord:
+    """Return a non-mutating copy of char with all equipped clothing removed."""
+    naked = shallow_copy(char)
+    naked.equipped_clothing = []
+    naked.extra_concealed_slots = []
+    return naked
+
+
+def _split_prompt_tokens(text: str) -> List[str]:
+    """Split a comma-separated prompt block into normalized non-empty lowercase tokens.
+
+    Collapses duplicate commas (e.g. ``@samneco,, transparent``) and surrounding
+    whitespace so whole-block quality comparisons remain accurate even if an LLM
+    tidies punctuation or spacing.
+    """
+    return [
+        re.sub(r"\s+", " ", part).strip().lower()
+        for part in (text or "").split(",")
+        if part.strip()
+    ]
+
+
+def _strip_matching_quality_edge(text: str, quality_style: str, side: str) -> Tuple[str, bool]:
+    """If ``text`` starts (side='prefix') or ends (side='postfix') with the full ``quality_style`` block, strip it.
+
+    Returns ``(updated_text, matched)``.
+    """
+    qa_clean = (quality_style or "").strip().strip(",").strip()
+    if not text or not qa_clean:
+        return text, False
+
+    qa_low = qa_clean.lower()
+    text_low = text.lower()
+
+    # Fast path: exact case-insensitive match at edge
+    if side == "prefix" and text_low.startswith(qa_low):
+        rest = text[len(qa_clean):]
+        if not rest or rest[0] in ",;\n\r\t ":
+            return rest.lstrip(" ,;\n\t"), True
+    if side == "postfix" and text_low.endswith(qa_low):
+        head = text[: len(text) - len(qa_clean)]
+        if not head or head[-1] in ",;\n\r\t ":
+            return head.rstrip(" ,;\n\t"), True
+
+    # Normalized token-sequence match (handles ',,' vs ',' and extra whitespace)
+    qa_tokens = _split_prompt_tokens(qa_clean)
+    if not qa_tokens:
+        return text, False
+    raw_segments = [seg.strip() for seg in text.split(",") if seg.strip()]
+    norm_segments = [re.sub(r"\s+", " ", seg).lower() for seg in raw_segments]
+    n = len(qa_tokens)
+    if len(norm_segments) < n:
+        return text, False
+
+    if side == "prefix" and norm_segments[:n] == qa_tokens:
+        return ", ".join(raw_segments[n:]).strip(" ,;\n\t"), True
+    if side == "postfix" and norm_segments[-n:] == qa_tokens:
+        return ", ".join(raw_segments[:-n]).strip(" ,;\n\t"), True
+
+    return text, False
+
+
+def has_quality_block_at_edge(body_prompt: str, quality_style: str, placement: str = "prefix") -> bool:
+    """Return True if ``body_prompt`` already contains the entire ``quality_style`` block at ``placement``."""
+    qa = (quality_style or "").strip().strip(",").strip()
+    if not qa or not (body_prompt or "").strip():
+        return False
+    side = "postfix" if (placement or "prefix").strip().lower() == "postfix" else "prefix"
+    _, matched = _strip_matching_quality_edge(body_prompt.strip(), qa, side)
+    return matched
+
+
+def strip_quality_from_prompt(prompt: str, quality_style: str) -> str:
+    """Remove LoRA tags and a matching leading/trailing Quality & Art Style block from a reference prompt."""
+    text = (prompt or "").strip()
+    if not text:
+        return ""
+    text = _LORA_TAG_RE.sub(", ", text)
+    text = re.sub(r",\s*,+", ", ", text).strip(" ,\n\t")
+
+    qa = (quality_style or "").strip().strip(",").strip()
+    if qa:
+        text, stripped_pre = _strip_matching_quality_edge(text, qa, "prefix")
+        if not stripped_pre:
+            text, _ = _strip_matching_quality_edge(text, qa, "postfix")
+    return text.strip(" ,\n\t")
+
+
 @dataclass
 class ClothingVisibility:
     """Result of evaluating outer-layer clothing concealment & displacement/opening."""
@@ -211,9 +331,15 @@ class GenitalVisibility:
     """Result of clothing-coverage / displacement visibility gating for genitals."""
     penis_exposed: bool = False
     vagina_exposed: bool = False
+    groin_exposed: bool = False
     penis_blockers: List[str] = field(default_factory=list)
     vagina_blockers: List[str] = field(default_factory=list)
     displaced_notes: List[str] = field(default_factory=list)
+
+    @property
+    def any_exposed(self) -> bool:
+        """True if either penis or vagina is uncovered/exposed."""
+        return bool(self.penis_exposed or self.vagina_exposed)
 
 
 @dataclass
@@ -223,6 +349,7 @@ class CharacterPromptSections:
     head_face: List[str] = field(default_factory=list)
     head_face_tags: List[str] = field(default_factory=list)
     body_build: List[str] = field(default_factory=list)
+    body_build_tags: List[str] = field(default_factory=list)
     body_build_llm: List[str] = field(default_factory=list)
     clothing: List[str] = field(default_factory=list)
     clothing_tags: List[str] = field(default_factory=list)
@@ -231,11 +358,14 @@ class CharacterPromptSections:
     missing_slots: List[str] = field(default_factory=list)
     direct_missing_tags: List[str] = field(default_factory=list)
     exposed_genitals: List[str] = field(default_factory=list)
+    exposed_genitals_tags: List[str] = field(default_factory=list)
     exposed_genitals_llm: List[str] = field(default_factory=list)
     race_prompt_snippets: List[str] = field(default_factory=list)
     equipped_weapons: List[str] = field(default_factory=list)
     undress_state: str = ""
     is_custom_clothes: bool = False
+    stomach_exposed: bool = False
+    is_smooth_doll_groin: bool = False
     hair_is_multicolored: bool = False
     hair_pattern_name: str = ""
     hair_primary_colour: str = ""
@@ -432,17 +562,43 @@ def find_matching_race_prompts(
     return matched
 
 
+def _format_skin_description(cov: BodyCovering) -> str:
+    """Format a MAIN_SKIN covering cleanly, respecting pattern & ignoring leftover c2 when NONE."""
+    c1 = humanize_colour(cov.c1)
+    if not c1:
+        return ""
+    pat_up = (cov.pattern or "").strip().upper()
+    if pat_up in {"", "NONE", "FLUID"}:
+        return f"{c1} skin"
+    if pat_up in {"FRECKLED", "FRECKLED_FACE"}:
+        return f"{c1} skin, freckles"
+    if covering_uses_second_colour(pat_up):
+        c2 = humanize_colour(cov.c2)
+        if c2 and c2 != c1:
+            pat_txt = humanize_token(pat_up)
+            return f"{c1} and {c2} {pat_txt} skin"
+    return f"{c1} skin"
+
+
 def _find_skin_covering(char: CharacterRecord) -> BodyCovering | None:
     """Resolve active torso skin covering respecting ``<torso type="..."/>``.
 
+    - Matches exact LT ``MAIN_SKIN`` covering IDs (``HUMAN``, ``DEMON_COMMON``, ``ANGEL``)
+      as well as legacy ``IMP`` -> ``DEMON_COMMON`` and ``*_SKIN`` coverings.
     - When ``torso_type == "HUMAN"`` (e.g., mouse-girl with human skin and a pink mouse tail),
       prefers ``HUMAN`` skin so tail/part-only coverings like ``innoxia_mouse_skin`` do not
       override torso skin.
-    - When ``torso_type`` is non-human (e.g. ``WarWar_alraune_torso``, ``GURETO_nomu_torso``,
-      ``DEMON_COMMON``), prioritizes the matching race/mod ``*_SKIN`` covering over leftover
+    - When ``torso_type`` is non-human (e.g. ``DEMON_COMMON``, ``ANGEL``, ``WarWar_alraune_torso``,
+      ``GURETO_nomu_torso``), prioritizes the matching race/mod skin covering over leftover
       ``HUMAN`` template entries.
     """
     torso_key = (char.torso_type or "").strip().upper()
+    if torso_key == "IMP":
+        torso_key = "DEMON_COMMON"
+
+    if torso_key in {"HUMAN", "DEMON_COMMON", "ANGEL"} and torso_key in char.coverings:
+        return char.coverings[torso_key]
+
     if torso_key in char.coverings and "SKIN" in torso_key:
         return char.coverings[torso_key]
 
@@ -451,12 +607,13 @@ def _find_skin_covering(char: CharacterRecord) -> BodyCovering | None:
             return char.coverings["HUMAN"]
 
     # Match torso author/race prefix (e.g. WarWar_alraune_torso -> WARWAR_ALRAUNE_SKIN,
-    # GURETO_nomu_torso -> GURETO_NOMU_SKIN, DEMON_COMMON -> DEMON_SKIN)
+    # GURETO_nomu_torso -> GURETO_NOMU_SKIN, DEMON_COMMON -> DEMON_COMMON / DEMON_SKIN)
     if torso_key and torso_key not in {"HUMAN", "NONE"}:
         torso_base = re.sub(r"_TORSO.*$", "", torso_key)
-        for candidate in (f"{torso_base}_SKIN", f"{torso_base.split('_')[0]}_SKIN"):
+        for candidate in (torso_base, f"{torso_base}_SKIN", f"{torso_base.split('_')[0]}_SKIN"):
             if candidate in char.coverings and not _is_elemental_covering_key(candidate):
-                return char.coverings[candidate]
+                if candidate in {"HUMAN", "DEMON_COMMON", "ANGEL"} or "SKIN" in candidate:
+                    return char.coverings[candidate]
 
         # Match modded/racial skins like WARWAR_ALRAUNE_SKIN or GURETO_NOMU_SKIN
         sub_key = (char.subspecies or "").strip().upper()
@@ -470,7 +627,7 @@ def _find_skin_covering(char: CharacterRecord) -> BodyCovering | None:
                 if f"_{race}_" in key and key.endswith("_SKIN") and not _is_elemental_covering_key(key):
                     return cov
 
-    for key in ("HUMAN", "DEMON_SKIN", "SKIN"):
+    for key in ("HUMAN", "DEMON_COMMON", "ANGEL", "DEMON_SKIN", "SKIN"):
         if key in char.coverings:
             return char.coverings[key]
     for key, cov in char.coverings.items():
@@ -522,9 +679,43 @@ _RACE_COVERING_ALIASES: Dict[str, Tuple[str, ...]] = {
 }
 
 
+# Animalistic / non-humanoid DEMON_* leg types (hooved, centaur, lamia/snake, arachnid, octopus, fish)
+_ANTHRO_DEMON_PART_TYPES = {
+    "DEMON_HOOFED",
+    "DEMON_HORSE_HOOFED",
+    "DEMON_SNAKE",
+    "DEMON_SPIDER",
+    "DEMON_OCTOPUS",
+    "DEMON_FISH",
+}
+
+# Direct LT body-part ID -> BodyCoveringType mappings for special vanilla parts.
+_DIRECT_PART_COVERING_MAP: Dict[str, Tuple[str, ...]] = {
+    "DEMON_COMMON": ("DEMON_COMMON",),
+    "DEMON_HAIR_TIP": ("DEMON_COMMON",),
+    "DEMON_TAPERED": ("DEMON_COMMON",),
+    "DEMON_HOOFED": ("DEMON_COMMON",),
+    "DEMON_FEATHERED": ("DEMON_FEATHER",),
+    "DEMON_HORSE": ("HORSE_HAIR",),
+    "DEMON_HORSE_HOOFED": ("HORSE_HAIR",),
+    "DEMON_SNAKE": ("SNAKE_SCALES",),
+    "DEMON_SPIDER": ("SPIDER_CHITIN",),
+    "DEMON_OCTOPUS": ("OCTOPUS_SKIN",),
+    "DEMON_FISH": ("FISH_SCALES",),
+    "ANGEL": ("ANGEL_FEATHER", "ANGEL"),
+    "LEATHERY": ("WING_LEATHER",),
+    "FEATHERED": ("FEATHERS",),
+    "INSECT": ("WING_CHITIN",),
+}
+
+_MOD_COAT_REMAINDER_PREFIXES = ("FUR", "WOOL", "SCALE", "FEATHER", "CHITIN", "SKIN")
+
+
 def _is_anthro_body_part(part_type: str) -> bool:
-    """True if a body-part type represents a non-human animal/furry/scaly/feathered morph."""
+    """True if a body-part type represents a non-human animal/furry/scaly/feathered/chitin morph."""
     key = (part_type or "").strip().upper()
+    if key in _ANTHRO_DEMON_PART_TYPES:
+        return True
     if key in _NON_ANTHRO_BODY_PART_TYPES:
         return False
     if key.startswith(("DEMON_", "ANGEL_", "ELF_", "LILIN_", "IMP_", "SLIME_", "HUMAN_")):
@@ -562,8 +753,21 @@ def _find_part_covering(
     part_type: str,
     prefer_skin: bool = False,
 ) -> Optional[BodyCovering]:
-    """Resolve the active covering (fur/wool/scales/feathers/hair/skin) for a specific body part."""
-    prefixes = _extract_part_race_prefixes(part_type)
+    """Resolve the active covering (fur/wool/scales/feathers/chitin/hair/skin) for a specific body part."""
+    part_key = (part_type or "").strip().upper()
+    if not part_key or part_key in {"HUMAN", "NONE"}:
+        return None
+
+    # 1. Exact LT vanilla mapping (DEMON_COMMON, DEMON_FEATHERED, DEMON_HORSE_HOOFED, WING_LEATHER, etc.)
+    if part_key in _DIRECT_PART_COVERING_MAP:
+        direct_keys = _DIRECT_PART_COVERING_MAP[part_key]
+        if prefer_skin and part_key == "ANGEL":
+            direct_keys = ("ANGEL", "ANGEL_FEATHER")
+        for cand in direct_keys:
+            if cand in char.coverings:
+                return char.coverings[cand]
+
+    prefixes = _extract_part_race_prefixes(part_key)
     if not prefixes:
         return None
 
@@ -587,10 +791,41 @@ def _find_part_covering(
                 if key.endswith(suffix) and (key.startswith(f"{pref}_") or f"_{pref}{suffix}" in key):
                     return cov
 
+    # Match modded extended/camelCase suffixes (e.g. CHARISMA_SPIDER_CHITINSMOOTH -> pref=CHARISMA_SPIDER)
+    for pref in prefixes:
+        for key, cov in char.coverings.items():
+            if _is_elemental_covering_key(key) or key.startswith(("HAIR_", "BODY_HAIR_", "PUBIC_HAIR_", "EYE_", "MAKEUP_")):
+                continue
+            if not key.startswith(f"{pref}_"):
+                continue
+            remainder = key[len(pref) + 1:]
+            if any(remainder.startswith(tok) for tok in _MOD_COAT_REMAINDER_PREFIXES):
+                return cov
+
     # LT special case: horse body coat covering is named HORSE_HAIR (never match other *_HAIR head hair!)
-    if any(p in {"HORSE", "EQUINE"} for p in prefixes) and "HORSE_HAIR" in char.coverings:
+    if any(p in {"HORSE", "EQUINE", "DEMON_HORSE"} for p in prefixes) and "HORSE_HAIR" in char.coverings:
         return char.coverings["HORSE_HAIR"]
     return None
+
+
+def _format_coat_label(covering_type: str) -> str:
+    """Turn a coat covering key like 'CHARISMA_SPIDER_CHITINSMOOTH' or 'FOX_FUR' into clean English."""
+    raw = (covering_type or "").strip().upper()
+    if raw == "HORSE_HAIR":
+        return "horse coat"
+    parts = raw.split("_")
+    if len(parts) >= 3 and parts[0] not in {"BODY", "PUBIC", "HAIR", "EYE", "SLIME", "DEMON", "ANGEL"}:
+        parts = parts[1:]
+    modifiers: List[str] = []
+    cleaned_words: List[str] = []
+    for tok in parts:
+        m = re.match(r"^(CHITIN|FUR|WOOL|SCALES?|FEATHERS?|SKIN)(SMOOTH|ROUGH|SHINY|GLOSSY|HARD|SOFT)$", tok)
+        if m:
+            modifiers.append(m.group(2).lower())
+            cleaned_words.append(m.group(1).lower())
+        else:
+            cleaned_words.append(tok.lower())
+    return " ".join(modifiers + cleaned_words).strip() or humanize_token(covering_type)
 
 
 def _has_full_body_coat(char: CharacterRecord) -> bool:
@@ -600,33 +835,28 @@ def _has_full_body_coat(char: CharacterRecord) -> bool:
 
 
 def _find_morph_coat_coverings(char: CharacterRecord) -> List[BodyCovering]:
-    """Return fur/wool/scale/feather/chitin/horse-hair coverings on active anthro body parts."""
+    """Return fur/wool/scale/feather/chitin/horse-hair coverings on active anthro body parts.
+
+    Only returns coverings explicitly tied to an active anthro torso/face/arm/leg part
+    so unused template coverings stored in <bodyCore> (such as DEMON_FEATHER on winged-none
+    demons/half-demons or leftover HORSE_HAIR) never leak into a character's body coat.
+    """
     if not _has_full_body_coat(char):
         return []
-    coat_suffixes = ("_FUR", "_WOOL", "_SCALES", "_FEATHERS", "_FEATHER", "_CHITIN")
     found: List[BodyCovering] = []
     seen_keys: Set[str] = set()
 
-    # First check explicit coverings for active anthro main parts (handles HORSE_HAIR, INNOXIA_SHEEP_WOOL, etc.)
     for part in (char.torso_type, char.face_type, char.arm_type, char.leg_type):
         if not _is_anthro_body_part(part):
             continue
         cov = _find_part_covering(char, part, prefer_skin=False)
-        if cov is not None and cov.covering_type not in seen_keys and not cov.covering_type.endswith("_SKIN"):
-            seen_keys.add(cov.covering_type)
-            found.append(cov)
-
-    if found:
-        return found
-
-    for key, cov in char.coverings.items():
-        if key in seen_keys or _is_elemental_covering_key(key):
+        if cov is None or cov.covering_type in seen_keys:
             continue
-        if key.startswith(("HAIR_", "BODY_HAIR_", "PUBIC_HAIR_")):
+        if cov.covering_type in {"HUMAN", "DEMON_COMMON", "ANGEL"} or cov.covering_type.endswith("_SKIN"):
             continue
-        if key.endswith(coat_suffixes) or key == "HORSE_HAIR":
-            seen_keys.add(key)
-            found.append(cov)
+        seen_keys.add(cov.covering_type)
+        found.append(cov)
+
     return found
 
 
@@ -852,23 +1082,20 @@ def check_genital_visibility(
     clothing_mode: str = "equipped",
     custom_clothes: str = "",
 ) -> GenitalVisibility:
-    """Determine whether penis/vagina are uncovered and visible based on clothing & displacement.
+    """Determine whether penis, vagina, or smooth doll groin are uncovered and visible.
 
-    Because exact per-item ``blockedParts`` tables live outside the save XML in
-    ``res/clothing/``, coverage is evaluated from equipped slots (PENIS, VAGINA,
-    GROIN, LEG, plus lower/full-body torso garments) combined with each garment's
-    saved ``<displacedList>``. Any displaced garment is treated as exposing the area
-    it otherwise covers; ALL covering layers must be absent or displaced for an organ
-    to be considered exposed.
+    Evaluates equipped slots (PENIS, VAGINA, GROIN, LEG, plus lower/full-body torso
+    garments) combined with each garment's saved ``<displacedList>``. Any displaced
+    garment is treated as exposing the area it otherwise covers; ALL covering layers
+    must be absent or displaced for an organ/groin to be considered exposed.
     """
     vis = GenitalVisibility()
-    if not char.has_penis and not char.has_vagina:
-        return vis
 
     if clothing_mode == "custom":
         text = (custom_clothes or "").strip().lower()
         explicitly_exposed = bool(text) and any(kw in text for kw in _CUSTOM_EXPOSED_KEYWORDS)
         if not text or explicitly_exposed:
+            vis.groin_exposed = True
             vis.penis_exposed = char.has_penis
             vis.vagina_exposed = char.has_vagina
         else:
@@ -880,6 +1107,7 @@ def check_genital_visibility(
 
     penis_blockers: List[str] = []
     vagina_blockers: List[str] = []
+    groin_blockers: List[str] = []
     displaced_notes: List[str] = []
 
     for item in char.equipped_clothing:
@@ -895,47 +1123,129 @@ def check_genital_visibility(
             penis_blockers.append(label)
         if covers_v:
             vagina_blockers.append(label)
+        if covers_p and covers_v:
+            groin_blockers.append(label)
 
     vis.penis_blockers = penis_blockers
     vis.vagina_blockers = vagina_blockers
     vis.displaced_notes = displaced_notes
+    vis.groin_exposed = len(groin_blockers) == 0
     vis.penis_exposed = char.has_penis and len(penis_blockers) == 0
     vis.vagina_exposed = char.has_vagina and len(vagina_blockers) == 0
     return vis
+
+
+def _is_stomach_exposed(
+    char: CharacterRecord,
+    clothing_mode: str = "equipped",
+    custom_clothes: str = "",
+) -> bool:
+    """True when the character's stomach/midriff is uncovered by clothing."""
+    if clothing_mode == "custom":
+        txt = (custom_clothes or "").strip().lower()
+        return (not txt) or any(kw in txt for kw in _CUSTOM_STOMACH_EXPOSED_KEYWORDS)
+    if not char.equipped_clothing:
+        return True
+    for item in char.equipped_clothing:
+        if item.is_displaced or _is_transparent_or_open(item):
+            continue
+        slot = (item.slot or "").strip().upper()
+        name_lower = item.display_name.lower()
+        if slot == "STOMACH":
+            return False
+        if slot == "TORSO_UNDER" and not any(kw in name_lower for kw in _CROP_TOP_KEYWORDS):
+            return False
+        if slot == "TORSO_OVER" and not any(kw in name_lower for kw in _NON_CONCEALING_TORSO_OVER_KEYWORDS):
+            return False
+    return True
+
+
+def _is_doll_or_genitalless(char: CharacterRecord) -> bool:
+    """True if the character has neither penis nor vagina (doll / mannequin / neuter).
+
+    Respects explicit Lilith's Throne gender codes containing '_P_' (penis) or '_V_'
+    (vagina) so characters whose gender enum declares genitals aren't misclassified
+    when only partial metadata is present.
+    """
+    if char.has_penis or char.has_vagina:
+        return False
+    gk = (char.gender_identity or "").strip().upper()
+    if "_P_" in gk or "_V_" in gk:
+        return False
+    return True
 
 
 def format_genital_descriptions(
     char: CharacterRecord,
     visibility: GenitalVisibility,
     include_refs: bool = False,
+    tag_mode: bool = False,
 ) -> List[str]:
-    """Format concise, faithful genital descriptions ONLY for exposed organs (single or dual).
+    """Format concise, high-adherence genital descriptions ONLY when uncovered.
 
-    Any numeric `(ref: ... cm)` cues are placed cleanly at the END of the organ phrase
-    rather than injected in the middle of modifiers.
+    - Omits the weak 'exposed ' prefix and separates base organ, size, girth, and
+      non-human type so Danbooru/booru models (e.g. Anima, Illustrious, Pony) and LLMs
+      preserve exact size/anatomy instead of dropping them.
+    - Adds 'full-package futanari' when a feminine/futanari character has BOTH penis
+      and vagina exposed.
+    - Explicitly describes smooth, featureless doll crotch when a character has NO
+      genitals and their groin is uncovered so models do not invent genitalia.
+    - Places any numeric `(ref: ... cm)` cues cleanly at the END of the phrase.
     """
     parts: List[str] = []
 
+    if _is_doll_or_genitalless(char):
+        if visibility.groin_exposed:
+            if tag_mode:
+                parts.extend(["smooth crotch", "featureless crotch", "no genitals", "ken doll anatomy"])
+            else:
+                parts.append("smooth featureless crotch with no genitals (doll-like anatomy)")
+        return parts
+
+    both_exposed = char.has_penis and visibility.penis_exposed and char.has_vagina and visibility.vagina_exposed
+    if both_exposed:
+        gender_key = (char.gender_identity or "").strip().upper()
+        if "FUTANARI" in gender_key or "HERMAPHRODITE" in gender_key or char.femininity >= 50:
+            parts.append("full-package futanari")
+
     if char.has_penis and visibility.penis_exposed:
-        p_bits: List[str] = []
         len_desc = penis_length_descriptor(char.penis_size_cm, include_cm_ref=False)
-        if len_desc:
-            p_bits.append(len_desc)
-        if char.penis_girth != 3:  # omit redundant default 'averagely-girthed'
-            p_bits.append(penis_girth_descriptor(char.penis_girth))
+        species_adj = ""
         if char.penis_type and char.penis_type.upper() not in {"HUMAN", "NONE"}:
             species_adj = format_subspecies(char.penis_type).replace("-morph", "")
-            p_bits.append(species_adj)
-        for mod in char.penis_mods:
-            mod_txt = humanize_token(mod)
-            if mod_txt and mod_txt not in {"smooth"}:
-                p_bits.append(mod_txt)
-        p_bits.append("penis")
-        if char.penis_pierced:
-            p_bits.append("(pierced)")
-        if include_refs and char.penis_size_cm >= 0:
-            p_bits.append(f"(ref: {char.penis_size_cm} cm)")
-        parts.append("exposed " + " ".join(p_bits))
+        mods = [
+            humanize_token(m)
+            for m in char.penis_mods
+            if humanize_token(m) and humanize_token(m) not in {"smooth"}
+        ]
+
+        if tag_mode:
+            parts.append("penis")
+            if len_desc:
+                parts.append(f"{len_desc} penis")
+            if char.penis_girth != 3:
+                parts.append(f"{penis_girth_descriptor(char.penis_girth)} penis")
+            if species_adj:
+                parts.append(f"{species_adj} penis")
+            for mod_txt in mods:
+                parts.append(f"{mod_txt} penis")
+            if char.penis_pierced:
+                parts.append("pierced penis")
+        else:
+            p_bits: List[str] = []
+            if len_desc:
+                p_bits.append(len_desc)
+            if char.penis_girth != 3:
+                p_bits.append(penis_girth_descriptor(char.penis_girth))
+            if species_adj:
+                p_bits.append(species_adj)
+            p_bits.extend(mods)
+            p_bits.append("penis")
+            if char.penis_pierced:
+                p_bits.append("(pierced)")
+            if include_refs and char.penis_size_cm >= 0:
+                p_bits.append(f"(ref: {char.penis_size_cm} cm)")
+            parts.append(" ".join(p_bits))
 
         # External testicles only (skip internal testicles)
         if not char.testicles_internal and char.testicle_count > 0:
@@ -948,28 +1258,45 @@ def format_genital_descriptions(
                 parts.append(f"{char.testicle_count} {t_size} testicles")
 
     if char.has_vagina and visibility.vagina_exposed:
-        v_bits: List[str] = []
+        species_adj = ""
         if char.vagina_type and char.vagina_type.upper() not in {"HUMAN", "NONE"}:
             species_adj = format_subspecies(char.vagina_type).replace("-morph", "")
-            v_bits.append(species_adj)
-        for mod in char.vagina_mods:
-            mod_txt = humanize_token(mod)
-            if mod_txt and mod_txt not in {"smooth", "muscle control"}:
-                v_bits.append(mod_txt)
-        v_bits.append("vagina")
-        if char.labia_size >= 3:
-            v_bits.append(f"with {labia_size_descriptor(char.labia_size)} labia")
-        elif char.labia_size == 0 and not char.has_penis:
-            v_bits.append("with neat labia")
-        if char.clit_size_cm >= 2:
-            clit_txt = clitoris_size_descriptor(char.clit_size_cm, include_cm_ref=False)
-            clit_phrase = f"and {clit_txt} clitoris"
-            if include_refs:
-                clit_phrase += f" (ref: {char.clit_size_cm} cm)"
-            v_bits.append(clit_phrase)
-        if char.vagina_pierced:
-            v_bits.append("(pierced)")
-        parts.append("exposed " + " ".join(v_bits))
+        mods = [
+            humanize_token(m)
+            for m in char.vagina_mods
+            if humanize_token(m) and humanize_token(m) not in {"smooth", "muscle control"}
+        ]
+        if tag_mode:
+            parts.append("pussy")
+            if species_adj:
+                parts.append(f"{species_adj} pussy")
+            for mod_txt in mods:
+                parts.append(f"{mod_txt} pussy")
+            if char.labia_size >= 3:
+                parts.append(f"{labia_size_descriptor(char.labia_size)} labia")
+            if char.clit_size_cm >= 2:
+                parts.append(f"{clitoris_size_descriptor(char.clit_size_cm, include_cm_ref=False)} clitoris")
+            if char.vagina_pierced:
+                parts.append("pierced pussy")
+        else:
+            v_bits: List[str] = []
+            if species_adj:
+                v_bits.append(species_adj)
+            v_bits.extend(mods)
+            v_bits.append("vagina")
+            if char.labia_size >= 3:
+                v_bits.append(f"with {labia_size_descriptor(char.labia_size)} labia")
+            elif char.labia_size == 0 and not char.has_penis:
+                v_bits.append("with neat labia")
+            if char.clit_size_cm >= 2:
+                clit_txt = clitoris_size_descriptor(char.clit_size_cm, include_cm_ref=False)
+                clit_phrase = f"and {clit_txt} clitoris"
+                if include_refs:
+                    clit_phrase += f" (ref: {char.clit_size_cm} cm)"
+                v_bits.append(clit_phrase)
+            if char.vagina_pierced:
+                v_bits.append("(pierced)")
+            parts.append(" ".join(v_bits))
 
     return parts
 
@@ -1103,6 +1430,7 @@ def extract_prompt_sections(
     if char.feral:
         sections.core_identity.append("feral")
 
+    mat_upper = (char.body_material or "FLESH").strip().upper()
     if _is_slime_material(char):
         slime_body = _find_first_covering(
             char,
@@ -1112,10 +1440,24 @@ def extract_prompt_sections(
             sections.core_identity.append(f"{_slime_covering_phrase(slime_body, noun='slime')} body")
         else:
             sections.core_identity.append("slime body")
+    elif mat_upper and mat_upper != "FLESH":
+        mat_label = humanize_token(mat_upper)
+        mat_cov = _find_first_covering(
+            char,
+            (
+                f"{mat_upper}_MAIN_SKIN",
+                f"{mat_upper}_MAIN_FUR",
+                f"{mat_upper}_MAIN_SCALES",
+                f"{mat_upper}_MAIN_FEATHER",
+                f"{mat_upper}_MAIN_CHITIN",
+            ),
+        )
+        if mat_cov is not None:
+            mat_col = _covering_colour_phrase(mat_cov, respect_pattern=True)
+            sections.core_identity.append(f"{mat_col} {mat_label} body".strip())
+        else:
+            sections.core_identity.append(f"{mat_label} body")
     else:
-        if char.body_material and char.body_material.upper() != "FLESH":
-            sections.core_identity.append(f"{humanize_token(char.body_material)} body")
-
         morph_coats = [c for c in _find_morph_coat_coverings(char) if not c.covering_type.startswith("SLIME_")]
         has_anthro_coat_or_muzzle = bool(morph_coats) and (
             _is_anthro_body_part(char.torso_type) or _is_anthro_body_part(char.face_type)
@@ -1125,20 +1467,18 @@ def extract_prompt_sections(
             if any(c.covering_type.endswith(("_FUR", "_WOOL")) or c.covering_type == "HORSE_HAIR" for c in morph_coats):
                 sections.core_identity.append("furry")
 
-        # Only emit torso skin when torso is NOT covered by a full animal coat (fur/scales/feathers/wool)
+        # Only emit torso skin when torso is NOT covered by a full animal coat (fur/scales/feathers/wool/chitin)
         torso_covered_by_coat = _is_anthro_body_part(char.torso_type) and bool(morph_coats)
         if not torso_covered_by_coat:
             skin = _find_skin_covering(char)
             if skin:
-                skin_col = humanize_colour(skin.c1)
-                if skin_col:
-                    sections.core_identity.append(f"{skin_col} skin")
+                skin_desc = _format_skin_description(skin)
+                if skin_desc:
+                    sections.core_identity.append(skin_desc)
 
         for coat in morph_coats:
             coat_col = _covering_colour_phrase(coat, respect_pattern=True)
-            coat_label = humanize_token(coat.covering_type)
-            if coat_label == "horse hair":
-                coat_label = "horse coat"
+            coat_label = _format_coat_label(coat.covering_type)
             if coat_col:
                 parts = [coat_col]
                 if coat.pattern and coat.pattern.upper() not in {"NONE", "FLUID"}:
@@ -1275,28 +1615,54 @@ def extract_prompt_sections(
         sections.head_face_tags.append(pupil_tag)
 
     head_extras: List[str] = []
-    if char.ear_type and char.ear_type.upper() not in {"HUMAN", "NONE"}:
-        ear_name = format_subspecies(char.ear_type).replace("-morph", "")
-        ear_col = ""
-        if not _is_slime_material(char):
-            ear_cov = _find_part_covering(char, char.ear_type, prefer_skin=False)
-            if ear_cov is not None and not ear_cov.covering_type.endswith("_SKIN"):
-                ear_col = _covering_colour_phrase(ear_cov, respect_pattern=True)
-        head_extras.append(f"{ear_col} {ear_name} ears".strip())
+    ear_up = (char.ear_type or "").strip().upper()
+    if ear_up and ear_up not in {"HUMAN", "NONE"}:
+        if ear_up == "DEMON_COMMON":
+            head_extras.append("pointed demon ears")
+        elif ear_up == "ANGEL":
+            head_extras.append("pointed angel ears")
+        else:
+            ear_name = format_subspecies(char.ear_type).replace("-morph", "")
+            ear_col = ""
+            if not _is_slime_material(char):
+                ear_cov = _find_part_covering(char, char.ear_type, prefer_skin=False)
+                if (
+                    ear_cov is not None
+                    and ear_cov.covering_type not in {"HUMAN", "DEMON_COMMON", "ANGEL"}
+                    and not ear_cov.covering_type.endswith("_SKIN")
+                ):
+                    ear_col = _covering_colour_phrase(ear_cov, respect_pattern=True)
+            head_extras.append(f"{ear_col} {ear_name} ears".strip())
 
-    if char.horn_type and char.horn_type.upper() != "NONE":
+    horn_up = (char.horn_type or "").strip().upper()
+    if horn_up and horn_up != "NONE":
         h_len = horn_length_descriptor(char.horn_length_cm)
-        h_cov = char.coverings.get("HORN")
+        is_antler = horn_up in {"ANTLERS", "REINDEER_RACK"} or "ANTLER" in horn_up
+        h_cov = (
+            char.coverings.get("ANTLER") or char.coverings.get("HORN")
+            if is_antler
+            else char.coverings.get("HORN")
+        )
         h_col = _covering_colour_phrase(h_cov, respect_pattern=True) if h_cov else ""
-        h_name = humanize_token(char.horn_type)
-        bits = [b for b in (h_len, h_col, h_name, "horns") if b]
+        if horn_up == "ANTLERS":
+            bits = [b for b in (h_len, h_col, "antlers") if b]
+        elif horn_up == "REINDEER_RACK":
+            bits = [b for b in (h_len, h_col, "reindeer antlers") if b]
+        else:
+            h_name = humanize_token(char.horn_type)
+            noun = "antlers" if is_antler else "horns"
+            if h_name.endswith(noun):
+                bits = [b for b in (h_len, h_col, h_name) if b]
+            else:
+                bits = [b for b in (h_len, h_col, h_name, noun) if b]
         head_extras.append(" ".join(bits))
 
     if char.antenna_type and char.antenna_type.upper() != "NONE":
         a_name = humanize_token(char.antenna_type)
         head_extras.append(f"{a_name} antennae")
 
-    if char.face_type and char.face_type.upper() not in {"HUMAN", "NONE"}:
+    face_up = (char.face_type or "").strip().upper()
+    if face_up and face_up not in {"HUMAN", "NONE", "DEMON_COMMON", "ANGEL"}:
         face_species = format_subspecies(char.face_type)
         if _is_anthro_body_part(char.face_type):
             head_extras.append(f"anthropomorphic {face_species} face/muzzle")
@@ -1335,6 +1701,10 @@ def extract_prompt_sections(
     sections.body_build.extend([b_size, m_desc])
     sections.body_build_llm.extend([b_size, m_desc])
 
+    is_doll_body = any(k in gender_key for k in _DOLL_GENDER_KEYWORDS) or _is_doll_or_genitalless(char)
+    stomach_exposed = _is_stomach_exposed(char, clothing_mode=clothing_mode, custom_clothes=custom_clothes)
+    sections.stomach_exposed = stomach_exposed
+
     if char.breast_size > 0:
         bust_prompt = bust_size_descriptor(char.breast_size, include_cup_ref=False)
         bust_llm = bust_size_descriptor(char.breast_size, include_cup_ref=True)
@@ -1343,6 +1713,9 @@ def extract_prompt_sections(
             bust_llm = f"{bust_llm} ({char.breast_rows} rows)"
         sections.body_build.append(bust_prompt)
         sections.body_build_llm.append(bust_llm)
+    elif is_doll_body and stomach_exposed:
+        sections.body_build.append("flat smooth chest, no breasts, nippleless")
+        sections.body_build_llm.append("flat smooth chest, no breasts, nippleless (doll-like chest)")
     elif subject_tag == "1boy":
         sections.body_build.append("flat male chest")
         sections.body_build_llm.append("flat male chest")
@@ -1357,18 +1730,43 @@ def extract_prompt_sections(
     sections.body_build_llm.extend([hip_llm, ass_txt])
 
     extra_anatomy: List[str] = []
-    # Transformed non-human animal limbs & foot structure (so LLM/image-gen knows limbs are morphed!)
+    # Transformed non-human animal limbs, multi-arm rows, & foot structure
+    arm_count_prefix = f"{char.arm_rows * 2} " if char.arm_rows > 1 else ""
     if _is_anthro_body_part(char.arm_type):
         arm_species = format_subspecies(char.arm_type).replace("-morph", "")
         arm_col = ""
         if not _is_slime_material(char):
             arm_cov = _find_part_covering(char, char.arm_type, prefer_skin=False)
-            if arm_cov is not None and not arm_cov.covering_type.endswith("_SKIN"):
+            if (
+                arm_cov is not None
+                and arm_cov.covering_type not in {"HUMAN", "DEMON_COMMON", "ANGEL"}
+                and not arm_cov.covering_type.endswith("_SKIN")
+            ):
                 arm_col = _covering_colour_phrase(arm_cov, respect_pattern=True)
-        extra_anatomy.append(f"{arm_col} {arm_species} arms".strip())
+        extra_anatomy.append(f"{arm_count_prefix}{arm_col} {arm_species} arms".replace("  ", " ").strip())
+    elif char.arm_rows > 1:
+        extra_anatomy.append(f"{char.arm_rows * 2} arms")
 
     if _is_anthro_body_part(char.leg_type):
-        leg_species = format_subspecies(char.leg_type).replace("-morph", "")
+        leg_up = (char.leg_type or "").strip().upper()
+        leg_species_map = {
+            "DEMON_HOOFED": "demon",
+            "DEMON_HORSE_HOOFED": "demon horse",
+            "DEMON_SNAKE": "demon snake",
+            "DEMON_SPIDER": "demon spider",
+            "DEMON_OCTOPUS": "demon octopus",
+            "DEMON_FISH": "demon fish",
+        }
+        leg_species = leg_species_map.get(leg_up) or format_subspecies(char.leg_type).replace("-morph", "")
+        leg_col = ""
+        if not _is_slime_material(char):
+            leg_cov = _find_part_covering(char, char.leg_type, prefer_skin=False)
+            if (
+                leg_cov is not None
+                and leg_cov.covering_type not in {"HUMAN", "DEMON_COMMON", "ANGEL"}
+                and not leg_cov.covering_type.endswith("_SKIN")
+            ):
+                leg_col = _covering_colour_phrase(leg_cov, respect_pattern=True)
         foot_prefix = ""
         fs_upper = (char.foot_structure or "").strip().upper()
         if fs_upper == "DIGITIGRADE":
@@ -1377,11 +1775,18 @@ def extract_prompt_sections(
             foot_prefix = "hooved"
         elif fs_upper and fs_upper not in {"PLANTIGRADE", "NONE"}:
             foot_prefix = humanize_token(fs_upper)
-        leg_bits = [b for b in (foot_prefix, leg_species, "legs") if b]
+        leg_bits = [b for b in (foot_prefix, leg_col, leg_species, "legs") if b]
         extra_anatomy.append(" ".join(leg_bits))
 
     if char.tail_type and char.tail_type.upper() != "NONE":
-        tail_species = format_subspecies(char.tail_type).replace("-morph", "")
+        tail_up = (char.tail_type or "").strip().upper()
+        tail_species_map = {
+            "DEMON_COMMON": "spaded demon",
+            "DEMON_HAIR_TIP": "hair-tipped demon",
+            "DEMON_TAPERED": "tapered demon",
+            "DEMON_HORSE": "demon horse",
+        }
+        tail_species = tail_species_map.get(tail_up) or format_subspecies(char.tail_type).replace("-morph", "")
         tail_col = ""
         if not _is_slime_material(char):
             tail_prefixes = _extract_part_race_prefixes(char.tail_type)
@@ -1411,8 +1816,17 @@ def extract_prompt_sections(
         sections.body_build_llm.append(tail_llm)
 
     if char.wing_type and char.wing_type.upper() != "NONE":
+        w_up = (char.wing_type or "").strip().upper()
         w_size = wing_size_descriptor(char.wing_size)
-        w_name = format_subspecies(char.wing_type).replace("-morph", "")
+        wing_name_map = {
+            "DEMON_COMMON": "leathery demon",
+            "DEMON_FEATHERED": "feathered demon",
+            "ANGEL": "feathered angel",
+            "LEATHERY": "leathery",
+            "FEATHERED": "feathered",
+            "INSECT": "insect",
+        }
+        w_name = wing_name_map.get(w_up) or format_subspecies(char.wing_type).replace("-morph", "")
         w_col = ""
         if not _is_slime_material(char):
             w_cov = _find_part_covering(char, char.wing_type, prefer_skin=False)
@@ -1429,6 +1843,7 @@ def extract_prompt_sections(
 
     sections.body_build.extend(extra_anatomy)
     sections.body_build_llm.extend(extra_anatomy)
+    sections.body_build_tags.extend(sections.body_build)
 
     # --- 4. Clothing (STRICT Equipped vs Custom separation; weapons omitted) ---
     if clothing_mode == "custom":
@@ -1492,18 +1907,27 @@ def extract_prompt_sections(
             sections.clothing_tags.append("nude")
             sections.clothing_slotted.append("nude (no clothes equipped)")
 
-    # --- 5. Optional Exposed Genitals (ONLY when enabled AND uncovered/displaced) ---
+    if stomach_exposed:
+        for tag in ("bare stomach", "navel"):
+            if tag not in sections.direct_missing_tags:
+                sections.direct_missing_tags.append(tag)
+
+    # --- 5. Optional Exposed Genitals (or Doll smooth-crotch when uncovered) ---
     if include_exposed_genitals:
         vis = check_genital_visibility(
             char,
             clothing_mode=clothing_mode,
             custom_clothes=custom_clothes,
         )
-        gen_prompt = format_genital_descriptions(char, vis, include_refs=False)
-        gen_llm = format_genital_descriptions(char, vis, include_refs=True)
+        gen_prompt = format_genital_descriptions(char, vis, include_refs=False, tag_mode=False)
+        gen_tags = format_genital_descriptions(char, vis, include_refs=False, tag_mode=True)
+        gen_llm = format_genital_descriptions(char, vis, include_refs=True, tag_mode=False)
         sections.exposed_genitals.extend(gen_prompt)
+        sections.exposed_genitals_tags.extend(gen_tags)
         sections.exposed_genitals_llm.extend(gen_llm)
+        sections.is_smooth_doll_groin = _is_doll_or_genitalless(char) and vis.groin_exposed
         sections.body_build.extend(gen_prompt)
+        sections.body_build_tags.extend(gen_tags)
         sections.body_build_llm.extend(gen_llm)
 
     # --- 6. Optional Equipped Weapons ---
@@ -1514,14 +1938,22 @@ def extract_prompt_sections(
 
 
 def apply_quality_placement(body_prompt: str, quality_style: str, placement: str = "prefix") -> str:
-    """Attach Quality & Art Style as prefix or postfix (no-op if blank)."""
+    """Attach Quality & Art Style as prefix or postfix (no-op if blank or already present at that edge).
+
+    Checks whether the entire ``quality_style`` block is already present at the configured
+    side (prefix or postfix, tolerant of duplicate commas / spacing) so LLM rewrites that
+    already echoed the quality block do not receive a duplicated copy.
+    """
     body = body_prompt.strip().strip(",").strip()
     qa = (quality_style or "").strip().strip(",").strip()
     if not qa:
         return body
     if not body:
         return qa
-    if placement.lower() == "postfix":
+    side = "postfix" if (placement or "prefix").strip().lower() == "postfix" else "prefix"
+    if has_quality_block_at_edge(body, qa, side):
+        return body
+    if side == "postfix":
         return f"{body}, {qa}"
     return f"{qa}, {body}"
 
@@ -1562,7 +1994,7 @@ def build_direct_prompt(
         tags.extend(t.lower() for t in sec.core_identity if t)
         tags.extend(r.lower() for r in sec.race_prompt_snippets if r)
         tags.extend(t.lower() for t in (sec.head_face_tags or sec.head_face) if t)
-        tags.extend(t.lower() for t in sec.body_build if t)
+        tags.extend(t.lower() for t in (sec.body_build_tags or sec.body_build) if t)
         if sec.is_custom_clothes:
             tags.extend(p.strip().lower() for p in sec.clothing_tags if p.strip())
             tags.extend(m.lower() for m in sec.direct_missing_tags if m)
@@ -1579,7 +2011,7 @@ def build_direct_prompt(
         tag_part = _dedupe_preserve(
             sec.core_identity + sec.race_prompt_snippets + (sec.head_face_tags or sec.head_face)
         )
-        build_phrase = ", ".join(sec.body_build)
+        build_phrase = ", ".join(sec.body_build_tags or sec.body_build)
         cloth_list = sec.clothing_tags or sec.clothing
         if sec.is_custom_clothes:
             cloth_phrase = f"wearing {', '.join(cloth_list)}"
@@ -1706,9 +2138,23 @@ def build_llm_messages(
         user_lines.append("   Genital Inclusion: OFF (do NOT describe genitals).")
     elif not sec.exposed_genitals_llm:
         user_lines.append("   Genital Visibility: covered / not exposed (do NOT describe genitals).")
-    else:
+    elif sec.is_smooth_doll_groin:
         user_lines.append(
-            "   Genital Visibility: exposed — include ONLY if visible in the intended portrait framing."
+            "   Genital Visibility: UNCOVERED DOLL/GENITALLESS — this character has NO genitals. "
+            "Explicitly describe a smooth, featureless crotch with no genitals (e.g., 'smooth crotch, featureless crotch, no genitals, ken doll anatomy') "
+            "so the image generator does not invent genitalia."
+        )
+    else:
+        gen_tag_hint = ", ".join(sec.exposed_genitals_tags) if sec.exposed_genitals_tags else ", ".join(sec.exposed_genitals)
+        user_lines.append(
+            "   Genital Visibility: UNCOVERED — include ONLY if visible in portrait framing. "
+            "Do NOT compress genitals into just 'exposed penis' or 'exposed vagina'; separate the base organ, "
+            f"exact size, and any non-human anatomy cleanly (e.g., {gen_tag_hint})."
+        )
+    if sec.stomach_exposed:
+        user_lines.append(
+            "   Exposed Torso / Stomach Rule: the character's stomach/midriff is uncovered — "
+            "explicitly include 'bare stomach' and 'navel' (or describe the bare midriff/belly) in the prompt."
         )
     if not sec.is_custom_clothes and sec.missing_slots:
         user_lines.append(
@@ -1734,6 +2180,98 @@ def build_llm_messages(
     user_lines.append("\nOutput ONLY the final prompt text:")
 
     return system_prompt, "\n".join(user_lines)
+
+
+def build_llm_variant_rewrite_messages(
+    char: CharacterRecord,
+    reference_prompt: str,
+    variant_target: str,
+    base_prompt: str,
+    style: StylePreset,
+    clothing_mode: str = "equipped",
+    custom_clothes: str = "",
+    quality_style: str = "",
+    extra_notes: str = "",
+    include_exposed_genitals: bool = False,
+    include_equipped_weapons: bool = False,
+    race_prompts: Optional[List[RacePromptEntry]] = None,
+    race_prompts_enabled: bool = True,
+) -> Tuple[str, str]:
+    """Compose (system_prompt, user_prompt) to rewrite an existing portrait prompt into a naked or clothed variant.
+
+    Preserves the pose, framing, expression, lighting, background, and overall prompt
+    structure from ``reference_prompt`` so generating with the same seed keeps visual
+    continuity while swapping only the clothing / nudity state.
+    """
+    target = (variant_target or "naked").strip().lower()
+    cleaned_ref = strip_quality_from_prompt(reference_prompt, quality_style)
+
+    if target == "naked":
+        target_char = make_naked_character_copy(char)
+        sys_prompt, usr_prompt = build_llm_messages(
+            char=target_char,
+            base_prompt=base_prompt,
+            style=style,
+            clothing_mode="equipped",
+            custom_clothes="",
+            quality_style=quality_style,
+            extra_notes=extra_notes,
+            include_exposed_genitals=True,
+            include_equipped_weapons=include_equipped_weapons,
+            race_prompts=race_prompts,
+            race_prompts_enabled=race_prompts_enabled,
+        )
+        rewrite_sys = (
+            "\n\n[Variant Rewrite Task — NAKED / NUDE VARIANT]:\n"
+            "You are rewriting the provided Reference Positive Prompt into a NAKED (nude) variant of the SAME character "
+            "intended to be rendered with the SAME seed.\n"
+            "- Keep the EXACT same pose, camera framing, expression, lighting, background, tag ordering, and overall "
+            "structure from the Reference Positive Prompt so the image changes as little as possible aside from removing clothes.\n"
+            "- Remove ALL clothing, underwear, footwear, socks, and wearable accessories (keep permanent body features "
+            "like ears, horns, wings, tail, hair, eyes, and skin/fur/slime).\n"
+            "- Add the character's nude state ('naked'), uncovered torso/body parts ('bare stomach', 'navel', and "
+            "'barefoot' if human/non-morphed feet), and the exact uncovered genital details (or smooth featureless doll "
+            "crotch/chest anatomy if genitalless) from the Character Visual Data below."
+        )
+    else:
+        sys_prompt, usr_prompt = build_llm_messages(
+            char=char,
+            base_prompt=base_prompt,
+            style=style,
+            clothing_mode=clothing_mode,
+            custom_clothes=custom_clothes,
+            quality_style=quality_style,
+            extra_notes=extra_notes,
+            include_exposed_genitals=include_exposed_genitals,
+            include_equipped_weapons=include_equipped_weapons,
+            race_prompts=race_prompts,
+            race_prompts_enabled=race_prompts_enabled,
+        )
+        rewrite_sys = (
+            "\n\n[Variant Rewrite Task — CLOTHED VARIANT]:\n"
+            "You are rewriting the provided Reference Positive Prompt (currently a naked portrait) into a CLOTHED "
+            "variant of the SAME character intended to be rendered with the SAME seed.\n"
+            "- Keep the EXACT same pose, camera framing, expression, lighting, background, tag ordering, and overall "
+            "structure from the Reference Positive Prompt so the image changes as little as possible aside from adding clothes.\n"
+            "- Remove 'naked', 'nude', covered genital / smooth-crotch tags, and any 'barefoot' or 'bare stomach'/'navel' "
+            "tags that are now covered by the outfit.\n"
+            "- Dress the character strictly in the visible clothing/outfit specified in the Character Visual Data below "
+            "(omitting concealed underlayers unless displaced/open/visible)."
+        )
+
+    if (quality_style or "").strip():
+        rewrite_sys += (
+            "\n- Do NOT include or repeat quality/art-style tags from the Reference Positive Prompt — "
+            "the application attaches the user's Quality & Art Style automatically."
+        )
+
+    full_sys = sys_prompt + rewrite_sys
+    ref_block = (
+        f"Reference Positive Prompt (preserve pose, framing, lighting, background, and structure):\n"
+        f"{cleaned_ref or '(none provided)'}\n\n"
+    )
+    full_usr = ref_block + usr_prompt
+    return full_sys, full_usr
 
 
 def build_disambiguation_summary(
@@ -1802,9 +2340,14 @@ def build_disambiguation_summary(
         lines.append(f"  Empty/Missing Slots: {', '.join(sec.missing_slots)}")
 
     # Genital anatomy & clothing-coverage status for user transparency
-    if char.has_penis or char.has_vagina:
+    if char.has_penis or char.has_vagina or _is_doll_or_genitalless(char):
         vis = check_genital_visibility(char, clothing_mode="equipped")
         gen_status: List[str] = []
+        if _is_doll_or_genitalless(char):
+            if vis.groin_exposed:
+                gen_status.append("Doll / Genitalless: uncovered (smooth featureless crotch, no genitals)")
+            else:
+                gen_status.append("Doll / Genitalless: covered by clothing (no genitals)")
         if char.has_penis:
             if vis.penis_exposed:
                 p_desc = format_genital_descriptions(

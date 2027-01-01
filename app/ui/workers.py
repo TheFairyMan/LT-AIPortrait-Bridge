@@ -79,6 +79,8 @@ class ImageGenWorker(QThread):
         game_id: str,
         character_id: str,
         loras: Optional[List[LoraEntry]] = None,
+        filename_prefix: str = "clothed",
+        filename_tag_suffix: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -90,6 +92,8 @@ class ImageGenWorker(QThread):
         self.game_id = game_id
         self.character_id = character_id
         self.loras = loras or []
+        self.filename_prefix = filename_prefix
+        self.filename_tag_suffix = filename_tag_suffix
 
     def run(self) -> None:
         try:
@@ -105,9 +109,10 @@ class ImageGenWorker(QThread):
                 game_root=self.game_root,
                 game_id=self.game_id,
                 character_id=self.character_id,
-                prefix="portrait",
+                prefix=self.filename_prefix,
                 ext=".png",
                 metadata=gen_meta,
+                tag_suffix=self.filename_tag_suffix,
             )
             self.finished_image.emit(str(saved_path))
         except Exception as exc:

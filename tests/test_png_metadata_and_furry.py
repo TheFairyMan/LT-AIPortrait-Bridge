@@ -113,7 +113,7 @@ class TestEyeC2AndFurryParsing(unittest.TestCase):
         self.assertIn("anthropomorphic wolf-morph face/muzzle", head)
         self.assertIn("grey wolf ears", head)
         self.assertIn("grey wolf arms", body)
-        self.assertIn("digitigrade wolf legs", body)
+        self.assertIn("digitigrade grey wolf legs", body)
         self.assertIn("grey wolf tail", body)
 
         # Kemonomimi rat-girl (human body/limbs/face + white rat ears & pale pink rat tail)
@@ -170,8 +170,8 @@ class TestEyeC2AndFurryParsing(unittest.TestCase):
         _, usr_nude = build_llm_messages(
             ferret, DEFAULT_BASE_PROMPT, _style("natural_english"), include_exposed_genitals=True
         )
-        # Penis ref is at the END (not right after 'average-sized')
-        self.assertIn("exposed average-sized girthy ferret sheathed tapered penis (ref: 18 cm)", usr_nude)
+        # Penis ref is at the END (not right after 'average-sized'), and no weak 'exposed ' prefix
+        self.assertIn("average-sized girthy ferret sheathed tapered penis (ref: 18 cm)", usr_nude)
         self.assertNotIn("average-sized (ref: 18 cm)", usr_nude)
         # Clitoris ref is AFTER 'clitoris' (not right after 'big')
         self.assertIn("and big clitoris (ref: 2 cm)", usr_nude)

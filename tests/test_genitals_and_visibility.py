@@ -118,11 +118,15 @@ class TestGenitalsAndDisplacement(unittest.TestCase):
         self.assertNotIn("penis", direct_off.lower())
         self.assertNotIn("vagina", direct_off.lower())
 
-        # Toggle ON -> direct prompt omits raw cm, LLM message includes (ref: ... cm)!
+        # Toggle ON -> direct prompt separates organ/size/species without 'exposed ' prefix and omits raw cm;
+        # LLM message includes trailing (ref: ... cm)!
         direct_on = build_direct_prompt(herm, _style("danbooru_tags"), include_exposed_genitals=True)
-        self.assertIn("exposed large thick wolf knotted penis (pierced)", direct_on.lower())
+        self.assertIn("full-package futanari", direct_on.lower())
+        self.assertIn("penis, large penis, thick penis, wolf penis, knotted penis, pierced penis", direct_on.lower())
         self.assertIn("large testicles", direct_on.lower())
-        self.assertIn("exposed wolf vagina with large labia and large clitoris", direct_on.lower())
+        self.assertIn("pussy, wolf pussy, large labia, large clitoris", direct_on.lower())
+        self.assertNotIn("exposed penis", direct_on.lower())
+        self.assertNotIn("exposed vagina", direct_on.lower())
         self.assertNotIn("cm", direct_on.lower())
 
         sys_msg, usr_msg = build_llm_messages(herm, DEFAULT_BASE_PROMPT, _style("natural_english"), include_exposed_genitals=True)
@@ -167,11 +171,12 @@ class TestGenitalsAndDisplacement(unittest.TestCase):
         self.assertFalse(vis2.penis_exposed)
         self.assertTrue(vis2.vagina_exposed)
 
-        # Completely nude -> internal testicles omitted
+        # Completely nude -> internal testicles omitted, clean separated tags + bare stomach/navel
         char.equipped_clothing = []
         direct = build_direct_prompt(char, _style("danbooru_tags"), include_exposed_genitals=True)
-        self.assertIn("exposed average-sized penis", direct.lower())
-        self.assertIn("exposed vagina", direct.lower())
+        self.assertIn("penis, average-sized penis", direct.lower())
+        self.assertIn("pussy", direct.lower())
+        self.assertIn("bare stomach, navel", direct.lower())
         self.assertNotIn("testicle", direct.lower())
 
     def test_custom_clothes_visibility_gating(self) -> None:
